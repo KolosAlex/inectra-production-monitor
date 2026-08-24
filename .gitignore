@@ -1,0 +1,34 @@
+# Runtime and production data
+_captures/
+*.log
+*.pid
+heartbeat.json
+state.json
+supervisor.json
+client-command.json
+client-command-result.json
+client-diagnostic.txt
+screen-current.json
+screen-current.png
+events_*.csv
+telemetry_*.csv
+
+# Local configuration and credentials
+client-config.json
+server-config.json
+telegram-config.json
+telegram-state.json
+
+# Build output
+_build/*.zip
+*.zip
+
+# Windows/editor files
+Thumbs.db
+Desktop.ini
+.DS_Store
+.vs/
+.vscode/
+*.user
+*.suo
+

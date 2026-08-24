@@ -1,0 +1,6 @@
+﻿Pattern;Operation;SortOrder
+(?i)D12|ЧЕРНОВ;ROUGHING;10
+(?i)Q10|ПРЕДЧИСТ;PREFINISH;20
+(?i)D6|ЧИСТОВ;FINISHING;30
+(?i)ДОРАБОТ|REWORK;REWORK;40
+.*;ADDITIONAL;90

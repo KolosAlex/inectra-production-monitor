@@ -1,0 +1,4 @@
+@echo off
+title INECTRA AUTOUPDATE FIX 2.1.1
+call "%~dp0CLIENT\INSTALL INECTRA CLIENT.bat"
+exit /b %ERRORLEVEL%

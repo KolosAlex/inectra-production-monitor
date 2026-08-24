@@ -1,0 +1,4 @@
+﻿Pattern;ProductName;WidthMm;HeightMm;PiecesPerSpindle;FinalProgramPattern;PriceRub;Notes
+(?i)КАЗАНСК.*300;Казанская 300;244.687;299.638;3;(?i)(__4|D6[_ .-]*0[.,]5);;Geometry verified from CNC program on 2026-08-20
+(?i)КАЗАНСК.*450;Казанская 450;;;2;(?i)(__4|D6[_ .-]*0[.,]5);;Two work zones verified from CNC program on 2026-08-20
+

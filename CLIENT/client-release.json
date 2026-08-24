@@ -1,0 +1,27 @@
+﻿{
+    "SchemaVersion":  1,
+    "ReleaseVersion":  "2.1.2",
+    "PublishedIso":  "2026-08-24T13:04:13.6781048+03:00",
+    "Files":  [
+                  {
+                      "Name":  "InectraClient.ps1",
+                      "Sha256":  "DE9C6FFEEBA9328AB3F2AC62DA0435926AEE8708004973B16B41847B1167F2A6",
+                      "Length":  28473
+                  },
+                  {
+                      "Name":  "Capture-InectraWindow.ps1",
+                      "Sha256":  "260E08C30CF7F56D825D8EDD101EEE254D9E5F6CDDFDE53BF61542F7D05E2C01",
+                      "Length":  5633
+                  },
+                  {
+                      "Name":  "Check-Client.ps1",
+                      "Sha256":  "0A701479B7B5FAF63779BC0988FDEC1186BE579E6395D4A628CAFF676C2998E4",
+                      "Length":  8084
+                  },
+                  {
+                      "Name":  "ClientSupervisor.ps1",
+                      "Sha256":  "1B51F30FC6CF106C3C97628DE1A909B5679AF79CB2691A4F303BC5B2BB7F9CA8",
+                      "Length":  21698
+                  }
+              ]
+}
