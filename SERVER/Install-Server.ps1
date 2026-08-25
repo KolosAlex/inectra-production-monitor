@@ -72,6 +72,7 @@ $config = [ordered]@{
     ScanSeconds = 60
     LookbackDays = 400
     MaxGcodeAnalysisBytes = 26214400
+    MaxTelemetryIntervalSeconds = 150
     MachineConfigPath = Join-Path $centralConfigRoot 'machines.csv'
     ProductConfigPath = Join-Path $centralConfigRoot 'products.csv'
     OperationConfigPath = Join-Path $centralConfigRoot 'operations.csv'

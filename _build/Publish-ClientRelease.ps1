@@ -1,6 +1,6 @@
 param(
     [string]$ClientRoot = '',
-    [string]$ReleaseVersion = '2.1.2'
+    [string]$ReleaseVersion = '2.1.3'
 )
 
 Set-StrictMode -Version 2.0

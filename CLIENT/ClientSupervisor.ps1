@@ -7,7 +7,7 @@
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
-$SupervisorVersion = '1.0.2'
+$SupervisorVersion = '1.1.0'
 $SupervisorScriptPath = $MyInvocation.MyCommand.Path
 $InstallRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $DataRoot = Join-Path $env:LOCALAPPDATA 'InectraProductionClient'
@@ -28,6 +28,7 @@ $Config = [ordered]@{
     SupervisorSeconds = 30
     UpdateSeconds = 300
     ClientStaleSeconds = 180
+    UiObserverStaleSeconds = 90
     SupervisorHeartbeatSeconds = 60
 }
 
@@ -43,6 +44,8 @@ $Computer = $env:COMPUTERNAME
 $SupervisorPidPath = Join-Path $DataRoot 'supervisor.pid'
 $ClientPidPath = Join-Path $DataRoot 'client.pid'
 $ClientHeartbeatPath = Join-Path $DataRoot 'heartbeat.json'
+$UiObserverPidPath = Join-Path $DataRoot 'ui-observer.pid'
+$UiObserverHeartbeatPath = Join-Path $DataRoot 'ui-heartbeat.json'
 $StatePath = Join-Path $DataRoot 'supervisor-state.json'
 $LogPath = Join-Path $DataRoot 'supervisor.log'
 $ClientScriptPath = Join-Path $InstallRoot 'InectraClient.ps1'
@@ -92,6 +95,8 @@ function Get-DefaultState {
         LastCommandResult = ''
         LastClientStartIso = ''
         ClientRestartCount = 0
+        LastUiObserverStartIso = ''
+        UiObserverRestartCount = 0
         LastSupervisorHeartbeatIso = ''
     }
 }
@@ -165,6 +170,59 @@ function Start-Client {
     Write-SupervisorLog 'Client start requested.'
 }
 
+function Stop-UiObserver {
+    $process = Get-ProcessFromPidFile $UiObserverPidPath
+    if ($null -eq $process) { return }
+    try {
+        Stop-Process -Id $process.Id -Force -ErrorAction Stop
+        Write-SupervisorLog ('UI observer stopped, PID ' + $process.Id)
+        Start-Sleep -Milliseconds 500
+    }
+    catch { Write-SupervisorLog ('UI observer stop failed: ' + $_.Exception.Message) }
+}
+
+function Start-UiObserver {
+    if (-not (Test-Path -LiteralPath $ClientScriptPath)) { throw 'InectraClient.ps1 is missing.' }
+    if ($null -ne (Get-ProcessFromPidFile $UiObserverPidPath)) { return }
+    $arguments = @(
+        '-NoProfile',
+        '-ExecutionPolicy', 'Bypass',
+        '-WindowStyle', 'Hidden',
+        '-File', ('"{0}"' -f $ClientScriptPath),
+        '-Mode', 'UiObserve'
+    ) -join ' '
+    Start-Process -FilePath 'powershell.exe' -ArgumentList $arguments -WindowStyle Hidden | Out-Null
+    $script:State.LastUiObserverStartIso = [DateTimeOffset]::Now.ToString('o')
+    $script:State.UiObserverRestartCount = [int]$script:State.UiObserverRestartCount + 1
+    Write-SupervisorLog 'UI observer start requested.'
+}
+
+function Ensure-UiObserverHealthy {
+    $process = Get-ProcessFromPidFile $UiObserverPidPath
+    if ($null -eq $process) {
+        if ([string]$script:State.LastUiObserverStartIso) {
+            try {
+                if (([DateTimeOffset]::Now - [DateTimeOffset]::Parse([string]$script:State.LastUiObserverStartIso)).TotalSeconds -lt 10) { return }
+            }
+            catch {}
+        }
+        Start-UiObserver
+        return
+    }
+
+    if (Test-Path -LiteralPath $UiObserverHeartbeatPath) {
+        try {
+            $heartbeatAge = ([DateTimeOffset]::Now - (Get-Item -LiteralPath $UiObserverHeartbeatPath).LastWriteTime).TotalSeconds
+            $processAge = ([DateTimeOffset]::Now - $process.StartTime).TotalSeconds
+            if ($processAge -gt [int]$Config.UiObserverStaleSeconds -and $heartbeatAge -gt [int]$Config.UiObserverStaleSeconds) {
+                Stop-UiObserver
+                Start-UiObserver
+            }
+        }
+        catch { Write-SupervisorLog ('UI observer health check failed: ' + $_.Exception.Message) }
+    }
+}
+
 function Restart-Client {
     param([string]$Reason)
     Write-SupervisorLog ('Client restart: ' + $Reason)
@@ -230,6 +288,7 @@ function Invoke-ReleaseUpdate {
     $downloads = New-Object System.Collections.Generic.List[object]
     $applied = New-Object System.Collections.Generic.List[object]
     $restartClient = $false
+    $restartUiObserver = $false
     $restartSupervisor = $false
     try {
         $fallbackReleaseRoot = Join-Path ([string]$Config.CentralRoot) '_CLIENT_RELEASE'
@@ -282,7 +341,9 @@ function Invoke-ReleaseUpdate {
         if ($downloads.Count -gt 0) {
             if (@($downloads | Where-Object { $_.Name -eq 'InectraClient.ps1' }).Count -gt 0) {
                 Stop-Client
+                Stop-UiObserver
                 $restartClient = $true
+                $restartUiObserver = $true
             }
             foreach ($item in $downloads) {
                 if (Test-Path -LiteralPath $item.Target) { Copy-Item -LiteralPath $item.Target -Destination $item.Backup -Force }
@@ -315,6 +376,7 @@ function Invoke-ReleaseUpdate {
             try { if (Test-Path -LiteralPath $item.Temporary) { Remove-Item -LiteralPath $item.Temporary -Force } } catch {}
         }
         if ($restartClient) { try { Start-Client } catch { Write-SupervisorLog ('Client restart after update failed: ' + $_.Exception.Message) } }
+        if ($restartUiObserver) { try { Start-UiObserver } catch { Write-SupervisorLog ('UI observer restart after update failed: ' + $_.Exception.Message) } }
         Save-JsonAtomic $script:State $StatePath
     }
 
@@ -406,6 +468,7 @@ function Process-RemoteCommand {
 function Write-SupervisorHeartbeat {
     $now = [DateTimeOffset]::Now
     $clientProcess = Get-ProcessFromPidFile $ClientPidPath
+    $uiObserverProcess = Get-ProcessFromPidFile $UiObserverPidPath
     $heartbeatAge = -1
     if (Test-Path -LiteralPath $ClientHeartbeatPath) {
         try { $heartbeatAge = [math]::Round(($now - (Get-Item -LiteralPath $ClientHeartbeatPath).LastWriteTime).TotalSeconds) } catch {}
@@ -416,6 +479,8 @@ function Write-SupervisorHeartbeat {
         SupervisorVersion = $SupervisorVersion
         ReleaseVersion = [string]$script:State.InstalledReleaseVersion
         ClientAlive = [bool]($null -ne $clientProcess)
+        UiObserverAlive = [bool]($null -ne $uiObserverProcess)
+        UiObserverRestartCount = [int]$script:State.UiObserverRestartCount
         ClientHeartbeatAgeSeconds = $heartbeatAge
         ClientRestartCount = [int]$script:State.ClientRestartCount
         LastUpdateResult = [string]$script:State.LastUpdateResult
@@ -432,6 +497,7 @@ function Write-SupervisorHeartbeat {
 
 function Show-Status {
     $clientProcess = Get-ProcessFromPidFile $ClientPidPath
+    $uiObserverProcess = Get-ProcessFromPidFile $UiObserverPidPath
     [pscustomobject][ordered]@{
         SupervisorVersion = $SupervisorVersion
         Computer = $Computer
@@ -440,6 +506,8 @@ function Show-Status {
         ReleaseVersion = $script:State.InstalledReleaseVersion
         ClientAlive = [bool]($null -ne $clientProcess)
         ClientPID = if ($null -ne $clientProcess) { $clientProcess.Id } else { '' }
+        UiObserverAlive = [bool]($null -ne $uiObserverProcess)
+        UiObserverPID = if ($null -ne $uiObserverProcess) { $uiObserverProcess.Id } else { '' }
         LastUpdateResult = $script:State.LastUpdateResult
         LastCommandResult = $script:State.LastCommandResult
     } | Format-List
@@ -467,6 +535,7 @@ try {
             else {
                 Ensure-ClientHealthy
             }
+            Ensure-UiObserverHealthy
             Process-RemoteCommand
 
             $heartbeatDue = $true

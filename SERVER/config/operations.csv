@@ -1,6 +1,9 @@
-﻿Pattern;Operation;SortOrder
-(?i)D12|ЧЕРНОВ;ROUGHING;10
-(?i)Q10|ПРЕДЧИСТ;PREFINISH;20
-(?i)D6|ЧИСТОВ;FINISHING;30
-(?i)ДОРАБОТ|REWORK;REWORK;40
+Pattern;Operation;SortOrder
+(?i)ДОРАБОТ|REWORK;REWORK;5
+(?i)ШКАНТ|КРЕП[ЕЁ]Ж|ПЕТЕЛ|ЧИСТК;PREPARATION;10
+(?i)ФАСК|ОБРЕЗ|ФИГУР;EDGE;20
+(?i)ГРАВ|V\d+;ENGRAVING;30
+(?i)ПРЕДЧИСТ|Q10;PREFINISH;40
+(?i)ЧЕРНОВ|D12;ROUGHING;50
+(?i)ЧИСТОВ|D6;FINISHING;60
 .*;ADDITIONAL;90

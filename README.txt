@@ -28,5 +28,5 @@ Release source:
 Local installation:
 %LOCALAPPDATA%\InectraProductionClient
 
-Client release: 2.1.2
+Client release: 2.1.3
 Supervisor: 1.0.2

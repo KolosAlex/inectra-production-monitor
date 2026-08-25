@@ -173,11 +173,13 @@ $config = [ordered]@{
     SendChangeNotifications = $true
     SummaryTimes = @('08:00', '20:00')
     ExpectedMachines = @('ТИТАН', 'ДРАКОН', 'ХИМЕРА', 'ОРЁЛ', 'ПЕГАС')
+    ScreenshotWaitSeconds = 45
 }
 $config | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $ConfigPath -Encoding UTF8
 
 $commands = @(
     @{ command='status'; description='Полная сводка по станкам' },
+    @{ command='details'; description='Подробная диагностика станков' },
     @{ command='work'; description='Работает или стоит' },
     @{ command='loaded'; description='Загруженные изделия и УП' },
     @{ command='help'; description='Список команд' }

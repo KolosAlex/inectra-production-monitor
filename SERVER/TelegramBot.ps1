@@ -8,7 +8,7 @@ Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
-$BotVersion = '1.2.1'
+$BotVersion = '1.5.1'
 $InstallRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 if (-not $ConfigPath) { $ConfigPath = Join-Path $InstallRoot 'telegram-config.json' }
 
@@ -27,6 +27,7 @@ $Config = [ordered]@{
     SendChangeNotifications = $true
     SummaryTimes = @('08:00', '20:00')
     ExpectedMachines = @('ТИТАН', 'ДРАКОН', 'ХИМЕРА', 'ОРЁЛ', 'ПЕГАС')
+    ScreenshotWaitSeconds = 45
 }
 
 if (Test-Path -LiteralPath $ConfigPath) {
@@ -73,7 +74,7 @@ function Load-State {
         try {
             $stored = Get-Content -LiteralPath $StatePath -Raw -Encoding UTF8 | ConvertFrom-Json
             foreach ($property in $stored.PSObject.Properties) {
-                $result[$property.Name] = $property.Value
+                if ($result.Contains($property.Name)) { $result[$property.Name] = $property.Value }
             }
         }
         catch { Write-BotLog ('State reset: ' + $_.Exception.Message) }
@@ -93,6 +94,15 @@ function Get-Value {
 
 function Resolve-MachineName {
     param([string]$Name, [string]$Folder, [string]$ComputerName)
+    # A loaded program can come from another machine's network folder. The
+    # physical workstation identity is authoritative for monitoring.
+    switch ($ComputerName.Trim().ToUpperInvariant()) {
+        'DESKTOP-H0S7871' { return 'ТИТАН' }
+        'DESKTOP-RV5VSN8' { return 'ДРАКОН' }
+        'DESKTOP-H79J8CU' { return 'ХИМЕРА' }
+        'DESKTOP-V0OIELV' { return 'ОРЁЛ' }
+        'DESKTOP-LJR4B9J' { return 'ПЕГАС' }
+    }
     $text = ($Name + ' ' + $Folder + ' ' + $ComputerName).ToUpperInvariant()
     if ($text -match 'ТИТАН|TITAN') { return 'ТИТАН' }
     if ($text -match 'ДРАКОН|DRAKON') { return 'ДРАКОН' }
@@ -187,6 +197,17 @@ function Get-MachineSnapshots {
                 $heartbeat = Get-Content -LiteralPath $file -Raw -Encoding UTF8 | ConvertFrom-Json
                 $timestamp = [DateTimeOffset]::Parse([string](Get-Value $heartbeat 'TimestampIso' ''))
                 $name = Resolve-MachineName ([string](Get-Value $heartbeat 'MachineName' '')) ([string](Get-Value $heartbeat 'MachineFolder' '')) ([string](Get-Value $heartbeat 'Computer' ''))
+                $uiHeartbeat = $null
+                $uiHeartbeatToken = ''
+                $uiHeartbeatSeen = $now
+                $uiPath = Join-Path (Split-Path -Parent $file) 'ui-heartbeat.json'
+                if (Test-Path -LiteralPath $uiPath) {
+                    try {
+                        $uiHeartbeat = Get-Content -LiteralPath $uiPath -Raw -Encoding UTF8 | ConvertFrom-Json
+                        $uiHeartbeatToken = [string](Get-Value $uiHeartbeat 'TimestampIso' '')
+                    }
+                    catch { Write-BotLog ('UI heartbeat read failed: ' + $_.Exception.Message) }
+                }
                 $heartbeatToken = [string](Get-Value $heartbeat 'TimestampIso' '')
                 $heartbeatSeen = $now
                 if ($previous.ContainsKey($name)) {
@@ -195,12 +216,21 @@ function Get-MachineSnapshots {
                     if ($oldToken -eq $heartbeatToken -and $oldSeenIso) {
                         try { $heartbeatSeen = [DateTimeOffset]::Parse($oldSeenIso) } catch {}
                     }
+                    $oldUiToken = [string](Get-Value $previous[$name] 'UiHeartbeatToken' '')
+                    $oldUiSeenIso = [string](Get-Value $previous[$name] 'UiHeartbeatSeenIso' '')
+                    if ($oldUiToken -eq $uiHeartbeatToken -and $oldUiSeenIso) {
+                        try { $uiHeartbeatSeen = [DateTimeOffset]::Parse($oldUiSeenIso) } catch {}
+                    }
                 }
                 # Freshness is measured by when this bot observed a new heartbeat,
                 # not by the CNC PC clock. Several stations have clock skew.
                 $age = [math]::Max(0, ($now - $heartbeatSeen).TotalSeconds)
+                $uiAge = if ($uiHeartbeatToken) { [math]::Max(0, ($now - $uiHeartbeatSeen).TotalSeconds) } else { [double]::PositiveInfinity }
+                $effectiveAge = [math]::Min($age, $uiAge)
                 if (-not $latest.ContainsKey($name) -or $timestamp -gt $latest[$name].Timestamp) {
-                    $stateInfo = Get-StateInfo $heartbeat $age
+                    $uiObservedState = ([string](Get-Value $uiHeartbeat 'UiState' '')).ToUpperInvariant()
+                    $uiStateFresh = $uiAge -le [double]$Config.OfflineAfterSeconds -and $uiObservedState -in @('RUN','HOLD','IDLE','ALARM')
+                    $stateInfo = if ($uiStateFresh) { Get-StateInfo $uiHeartbeat $uiAge } else { Get-StateInfo $heartbeat $age }
                     $clientState = $null
                     $statePath = Join-Path (Split-Path -Parent $file) 'state.json'
                     if (Test-Path -LiteralPath $statePath) {
@@ -221,8 +251,8 @@ function Get-MachineSnapshots {
                         }
                         catch {}
                     }
-                    $online = $age -le [double]$Config.OfflineAfterSeconds
-                    if ($online -and $controllerFresh -and [bool](Get-Value $heartbeat 'InectraRunning' $false)) {
+                    $online = $effectiveAge -le [double]$Config.OfflineAfterSeconds
+                    if (-not $uiStateFresh -and $online -and $controllerFresh -and [bool](Get-Value $heartbeat 'InectraRunning' $false)) {
                         if ($cycleId -and $cycleStartIso) {
                             if ($controllerState -like 'HOLD*') {
                                 $stateInfo = [pscustomobject]@{ Code='PAUSED'; Label='🟠 ПАУЗА'; Group='STOPPED' }
@@ -245,6 +275,18 @@ function Get-MachineSnapshots {
                     $programElapsedSeconds = Get-ElapsedSeconds $programStartIso $durationEnd
                     $cycleElapsedSeconds = Get-ElapsedSeconds $cycleStartIso $durationEnd
                     $stateElapsedSeconds = Get-ElapsedSeconds $controllerObservedIso $durationEnd
+                    $uiStateSinceIso = ''
+                    if ($uiStateFresh) {
+                        $uiStateSince = $now
+                        if ($previous.ContainsKey($name) -and [string](Get-Value $previous[$name] 'StateCode' '') -eq [string]$stateInfo.Code) {
+                            $oldUiStateSinceIso = [string](Get-Value $previous[$name] 'UiStateSinceIso' '')
+                            if ($oldUiStateSinceIso) {
+                                try { $uiStateSince = [DateTimeOffset]::Parse($oldUiStateSinceIso) } catch {}
+                            }
+                        }
+                        $uiStateSinceIso = $uiStateSince.ToString('o')
+                        $stateElapsedSeconds = [math]::Max(0, ($now - $uiStateSince).TotalSeconds)
+                    }
                     $latest[$name] = [pscustomobject][ordered]@{
                         Name = $name
                         Order = Get-MachineOrder $name
@@ -253,12 +295,15 @@ function Get-MachineSnapshots {
                         StateGroup = $stateInfo.Group
                         Product = Clean-DisplayName ([string](Get-Value $heartbeat 'Product' ''))
                         Program = Clean-DisplayName ([string](Get-Value $heartbeat 'Program' ''))
-                        AgeSeconds = $age
-                        AgeText = Get-AgeText $age
+                        AgeSeconds = $effectiveAge
+                        AgeText = Get-AgeText $effectiveAge
                         Timestamp = $timestamp
                         HeartbeatToken = $heartbeatToken
                         HeartbeatSeenIso = $heartbeatSeen.ToString('o')
-                        ClientVersion = [string](Get-Value $heartbeat 'ClientVersion' '')
+                        UiHeartbeatToken = $uiHeartbeatToken
+                        UiHeartbeatSeenIso = $uiHeartbeatSeen.ToString('o')
+                        UiStateSinceIso = $uiStateSinceIso
+                        ClientVersion = $(if ($uiStateFresh) { [string](Get-Value $uiHeartbeat 'ClientVersion' '') } else { [string](Get-Value $heartbeat 'ClientVersion' '') })
                         ProgramStartIso = $programStartIso
                         ProgramElapsedText = Get-DurationText $programElapsedSeconds
                         CycleStartIso = $cycleStartIso
@@ -288,6 +333,9 @@ function Get-MachineSnapshots {
                 Timestamp = $null
                 HeartbeatToken = ''
                 HeartbeatSeenIso = ''
+                UiHeartbeatToken = ''
+                UiHeartbeatSeenIso = ''
+                UiStateSinceIso = ''
                 ClientVersion = ''
                 ProgramStartIso = ''
                 ProgramElapsedText = '—'
@@ -478,6 +526,154 @@ function Send-TelegramText {
     $null = Invoke-TelegramApi 'sendMessage' @{ chat_id=[string]$ChatId; text=$Text; disable_web_page_preview=$true } 30
 }
 
+function Get-MachineComputerName {
+    param([string]$MachineName)
+    switch ($MachineName.ToUpperInvariant()) {
+        'ТИТАН' { return 'DESKTOP-H0S7871' }
+        'ДРАКОН' { return 'DESKTOP-RV5VSN8' }
+        'ХИМЕРА' { return 'DESKTOP-H79J8CU' }
+        'ОРЁЛ' { return 'DESKTOP-V0OIELV' }
+        'ОРЕЛ' { return 'DESKTOP-V0OIELV' }
+        'ПЕГАС' { return 'DESKTOP-LJR4B9J' }
+        default { return '' }
+    }
+}
+
+function Request-MachineScreenshots {
+    param([object[]]$Machines)
+    $requests = New-Object System.Collections.Generic.List[object]
+    foreach ($machine in $Machines) {
+        $computer = Get-MachineComputerName ([string]$machine.Name)
+        if (-not $computer) { continue }
+        $machineRoot = Join-Path ([string]$Config.InputRoot) $computer
+        if (-not (Test-Path -LiteralPath $machineRoot -PathType Container)) { continue }
+        $imagePath = Join-Path $machineRoot 'screen-current.png'
+        $beforeUtc = [datetime]::MinValue
+        if (Test-Path -LiteralPath $imagePath -PathType Leaf) {
+            try { $beforeUtc = (Get-Item -LiteralPath $imagePath).LastWriteTimeUtc } catch {}
+        }
+        $commandId = 'CAPTURE-SCREEN-' + [guid]::NewGuid().ToString('N')
+        $command = [ordered]@{
+            Id = $commandId
+            Command = 'CAPTURE_SCREEN'
+            RequestedIso = [DateTimeOffset]::Now.ToString('o')
+            RequestedBy = $Computer
+        }
+        $commandPath = Join-Path $machineRoot 'client-command.json'
+        try {
+            Save-JsonAtomic $command $commandPath
+            $requests.Add([pscustomobject]@{
+                Machine = $machine
+                Computer = $computer
+                ImagePath = $imagePath
+                ResultPath = Join-Path $machineRoot 'client-command-result.json'
+                CommandId = $commandId
+                BeforeUtc = $beforeUtc
+                WaitForAck = ([string]$machine.StateCode -ne 'OFFLINE')
+            })
+        }
+        catch { Write-BotLog ('Screenshot request failed for ' + $computer + ': ' + $_.Exception.Message) }
+    }
+    return @($requests.ToArray())
+}
+
+function Wait-MachineScreenshots {
+    param([object[]]$Requests)
+    $deadline = [DateTimeOffset]::Now.AddSeconds([math]::Max(5, [int]$Config.ScreenshotWaitSeconds))
+    while ([DateTimeOffset]::Now -lt $deadline) {
+        $pending = 0
+        foreach ($request in $Requests) {
+            if (-not [bool]$request.WaitForAck) { continue }
+            $ready = $false
+            if (Test-Path -LiteralPath ([string]$request.ImagePath) -PathType Leaf) {
+                try {
+                    $ready = (Get-Item -LiteralPath ([string]$request.ImagePath)).LastWriteTimeUtc -gt [datetime]$request.BeforeUtc
+                }
+                catch {}
+            }
+            if (-not $ready -and (Test-Path -LiteralPath ([string]$request.ResultPath) -PathType Leaf)) {
+                try {
+                    $commandResult = Get-Content -LiteralPath ([string]$request.ResultPath) -Raw -Encoding UTF8 | ConvertFrom-Json
+                    $ready = [string](Get-Value $commandResult 'CommandId' '') -eq [string]$request.CommandId
+                }
+                catch {}
+            }
+            if (-not $ready) { $pending++ }
+        }
+        if ($pending -eq 0) {
+            Start-Sleep -Seconds 4
+            break
+        }
+        Start-Sleep -Seconds 1
+    }
+}
+
+function Send-TelegramPhoto {
+    param([string]$ChatId, [string]$Path, [string]$Caption)
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { throw ('Screenshot is missing: ' + $Path) }
+    Add-Type -AssemblyName System.Net.Http
+    $client = $null
+    $form = $null
+    $stream = $null
+    $fileContent = $null
+    $response = $null
+    try {
+        $client = [Net.Http.HttpClient]::new()
+        $client.Timeout = [TimeSpan]::FromSeconds(60)
+        $form = [Net.Http.MultipartFormDataContent]::new()
+        $form.Add([Net.Http.StringContent]::new([string]$ChatId), 'chat_id')
+        $form.Add([Net.Http.StringContent]::new($Caption, [Text.Encoding]::UTF8), 'caption')
+        $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+        $fileContent = [Net.Http.StreamContent]::new($stream)
+        $fileContent.Headers.ContentType = [Net.Http.Headers.MediaTypeHeaderValue]::new('image/png')
+        $form.Add($fileContent, 'photo', [IO.Path]::GetFileName($Path))
+        $uri = 'https://api.telegram.org/bot{0}/sendPhoto' -f ([string]$Config.BotToken)
+        $response = $client.PostAsync($uri, $form).GetAwaiter().GetResult()
+        $body = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+        if (-not $response.IsSuccessStatusCode) { throw ('Telegram sendPhoto failed: HTTP ' + [int]$response.StatusCode + ' ' + $body) }
+        $payload = $body | ConvertFrom-Json
+        if (-not [bool](Get-Value $payload 'ok' $false)) { throw 'Telegram sendPhoto returned ok=false.' }
+    }
+    finally {
+        if ($null -ne $response) { $response.Dispose() }
+        if ($null -ne $fileContent) { $fileContent.Dispose() }
+        if ($null -ne $stream) { $stream.Dispose() }
+        if ($null -ne $form) { $form.Dispose() }
+        if ($null -ne $client) { $client.Dispose() }
+    }
+}
+
+function Send-StatusWithScreenshots {
+    param([string]$ChatId)
+    $machines = @(Get-MachineSnapshots)
+    Send-TelegramText $ChatId (Format-Status $machines)
+    Send-TelegramText $ChatId '📸 Запрашиваю свежие скриншоты станков…'
+    $requests = @(Request-MachineScreenshots $machines)
+    if ($requests.Count -gt 0) { Wait-MachineScreenshots $requests }
+
+    $sent = 0
+    foreach ($machine in $machines) {
+        $computer = Get-MachineComputerName ([string]$machine.Name)
+        $imagePath = if ($computer) { Join-Path (Join-Path ([string]$Config.InputRoot) $computer) 'screen-current.png' } else { '' }
+        if ($imagePath -and (Test-Path -LiteralPath $imagePath -PathType Leaf)) {
+            try {
+                $fileTime = [DateTimeOffset](Get-Item -LiteralPath $imagePath).LastWriteTime
+                $ageSeconds = [math]::Max(0, ([DateTimeOffset]::Now - $fileTime).TotalSeconds)
+                $freshness = if ($ageSeconds -le 120) { 'свежий снимок' } else { 'последний снимок' }
+                $caption = ('📷 {0} · {1}' + "`n" + '{2}: {3}') -f $machine.Name, $machine.StateLabel, $freshness, (Get-AgeText $ageSeconds)
+                Send-TelegramPhoto $ChatId $imagePath $caption
+                $sent++
+            }
+            catch { Write-BotLog ('Screenshot send failed for ' + [string]$machine.Name + ': ' + $_.Exception.Message) }
+        }
+        else {
+            try { Send-TelegramText $ChatId ('📷 {0}: скриншот пока недоступен.' -f $machine.Name) }
+            catch { Write-BotLog ('Screenshot absence notice failed: ' + $_.Exception.Message) }
+        }
+    }
+    if ($sent -eq 0) { Send-TelegramText $ChatId 'Свежие скриншоты получить не удалось. Сводка выше актуальна.' }
+}
+
 function Send-ToConfiguredChats {
     param([string]$Text)
     foreach ($chatId in @($Config.ChatIds)) {
@@ -485,6 +681,18 @@ function Send-ToConfiguredChats {
         try { Send-TelegramText ([string]$chatId) $Text }
         catch { Write-BotLog ('Send failed: ' + $_.Exception.Message) }
     }
+}
+
+function Set-TelegramCommands {
+    $commands = @(
+        @{ command='status'; description='Полная сводка по станкам' },
+        @{ command='details'; description='Подробная диагностика станков' },
+        @{ command='work'; description='Работает или стоит' },
+        @{ command='loaded'; description='Загруженные изделия и УП' },
+        @{ command='help'; description='Список команд' }
+    )
+    try { $null = Invoke-TelegramApi 'setMyCommands' @{ commands=$commands } 30 }
+    catch { Write-BotLog ('Telegram command setup failed: ' + $_.Exception.Message) }
 }
 
 function Test-AuthorizedChat {
@@ -504,16 +712,15 @@ function Process-Update {
     }
     $text = ([string](Get-Value $message 'text' '')).Trim()
     $command = (($text -split '\s+')[0] -replace '@[^\s]+$','').ToLowerInvariant()
-    $machines = Get-MachineSnapshots
     switch ($command) {
-        '/start' { Send-TelegramText $chatId ("✅ Бот мониторинга INECTRA работает.`n`n" + (Format-Status $machines)); break }
-        '/status' { Send-TelegramText $chatId (Format-Status $machines); break }
-        '/details' { Send-TelegramText $chatId (Format-Details $machines); break }
-        '/work' { Send-TelegramText $chatId (Format-Work $machines); break }
-        '/loaded' { Send-TelegramText $chatId (Format-Loaded $machines); break }
-        '/help' { Send-TelegramText $chatId "Команды:`n/status — компактная сводка`n/details — полная диагностика`n/work — работает или стоит`n/loaded — загруженные изделия и УП`n/help — помощь"; break }
+        '/start' { Send-TelegramText $chatId ("✅ Бот мониторинга INECTRA работает.`n`n" + (Format-Status (Get-MachineSnapshots))); break }
+        '/status' { Send-StatusWithScreenshots $chatId; break }
+        '/details' { Send-TelegramText $chatId (Format-Details (Get-MachineSnapshots)); break }
+        '/work' { Send-TelegramText $chatId (Format-Work (Get-MachineSnapshots)); break }
+        '/loaded' { Send-TelegramText $chatId (Format-Loaded (Get-MachineSnapshots)); break }
+        '/help' { Send-TelegramText $chatId "Команды:`n/status — сводка и свежие скриншоты станков`n/details — полная диагностика`n/work — работает или стоит`n/loaded — загруженные изделия и УП`n/help — помощь"; break }
         default {
-            if ($text) { Send-TelegramText $chatId "Не понял команду. Нажми /status или /help." }
+            if ($text) { Send-TelegramText $chatId 'Не понял команду. Нажми /status или /help.' }
         }
     }
 }
@@ -579,7 +786,9 @@ if (-not [string]$Config.BotToken -or @($Config.ChatIds).Count -eq 0) {
 }
 
 if ($Mode -eq 'Once') {
-    Send-ToConfiguredChats (Format-Status (Get-MachineSnapshots))
+    foreach ($chatId in @($Config.ChatIds)) {
+        if ([string]$chatId) { Send-StatusWithScreenshots ([string]$chatId) }
+    }
     exit 0
 }
 
@@ -589,6 +798,7 @@ $PID | Set-Content -LiteralPath $PidPath -Encoding ASCII
 
 try {
     Write-BotLog ('Bot started, version ' + $BotVersion)
+    Set-TelegramCommands
     $null = Invoke-StatusScan $true
     $lastScan = [DateTimeOffset]::Now
     while ($true) {

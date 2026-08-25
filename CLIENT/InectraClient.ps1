@@ -1,5 +1,5 @@
 ﻿param(
-    [ValidateSet('Run', 'Once', 'Status')]
+    [ValidateSet('Run', 'Once', 'Status', 'UiObserve')]
     [string]$Mode = 'Run',
     [string]$ConfigPath = ''
 )
@@ -7,7 +7,7 @@
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
-$ClientVersion = '2.1.2'
+$ClientVersion = '2.2.1'
 $InstallRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 if (-not $ConfigPath) { $ConfigPath = Join-Path $InstallRoot 'client-config.json' }
 
@@ -22,6 +22,8 @@ $Config = [ordered]@{
     TelemetrySeconds = 60
     HeartbeatSeconds = 30
     SyncSeconds = 60
+    UiTelemetrySeconds = 10
+    UiSyncSeconds = 30
     ControllerEvidenceMaxAgeSeconds = 120
 }
 
@@ -41,10 +43,23 @@ $TelemetryDir = Join-Path $DataRoot 'telemetry'
 $StatePath = Join-Path $DataRoot 'state.json'
 $HeartbeatPath = Join-Path $DataRoot 'heartbeat.json'
 $PidPath = Join-Path $DataRoot 'client.pid'
+$UiObserverPidPath = Join-Path $DataRoot 'ui-observer.pid'
+$UiHeartbeatPath = Join-Path $DataRoot 'ui-heartbeat.json'
 $InternalLogPath = Join-Path $DataRoot 'client.log'
 $TaskListPath = Join-Path $env:LOCALAPPDATA 'Inectra CNC Visualizer\tasklist_unsaved.ini'
 $ControllerLogPath = Join-Path $env:LOCALAPPDATA 'Inectra CNC Visualizer\Syslog\InectraCNC3.log'
 $Computer = $env:COMPUTERNAME
+
+function Get-FixedMachineIdentity {
+    switch ($Computer.ToUpperInvariant()) {
+        'DESKTOP-H0S7871' { return [pscustomobject]@{ Name='ТИТАН'; Folder='1 СТАНОК ТИТАН' } }
+        'DESKTOP-RV5VSN8' { return [pscustomobject]@{ Name='ДРАКОН'; Folder='2 СТАНОК ДРАКОН' } }
+        'DESKTOP-H79J8CU' { return [pscustomobject]@{ Name='ХИМЕРА'; Folder='3 СТАНОК ХИМЕРА' } }
+        'DESKTOP-V0OIELV' { return [pscustomobject]@{ Name='ОРЕЛ'; Folder='4 СТАНОК ОРЕЛ' } }
+        'DESKTOP-LJR4B9J' { return [pscustomobject]@{ Name='ПЕГАС'; Folder='5 СТАНОК ПЕГАС' } }
+        default { return $null }
+    }
+}
 
 New-Item -ItemType Directory -Path $EventsDir, $TelemetryDir -Force | Out-Null
 
@@ -55,6 +70,180 @@ function Write-InternalLog {
             Add-Content -LiteralPath $InternalLogPath -Encoding UTF8
     }
     catch {}
+}
+
+try {
+    Add-Type -AssemblyName System.Drawing
+    if (-not ([System.Management.Automation.PSTypeName]'InectraMonitor.UiNative').Type) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+
+namespace InectraMonitor {
+    [StructLayout(LayoutKind.Sequential)]
+    public struct UiRect {
+        public int Left;
+        public int Top;
+        public int Right;
+        public int Bottom;
+    }
+
+    public static class UiNative {
+        [DllImport("user32.dll")]
+        public static extern bool GetWindowRect(IntPtr hWnd, out UiRect rect);
+
+        [DllImport("user32.dll")]
+        public static extern bool IsIconic(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr GetForegroundWindow();
+
+        [DllImport("user32.dll")]
+        public static extern bool PrintWindow(IntPtr hWnd, IntPtr hdcBlt, uint flags);
+
+        [DllImport("user32.dll")]
+        public static extern bool SetProcessDPIAware();
+    }
+}
+'@
+    }
+    [void][InectraMonitor.UiNative]::SetProcessDPIAware()
+}
+catch {
+    Write-InternalLog ('UI state detector initialization failed: ' + $_.Exception.Message)
+}
+
+function Measure-InectraUiButton {
+    param([System.Drawing.Bitmap]$Bitmap)
+
+    $unknown = [pscustomobject][ordered]@{ State='UNKNOWN'; Confidence=0.0; MatchingRows=0 }
+    if ($null -eq $Bitmap -or $Bitmap.Width -lt 800 -or $Bitmap.Height -lt 500) { return $unknown }
+
+    # The status button is anchored in the upper-right status panel. Search a
+    # deliberately wider band so title-bar/DPI differences do not shift it out.
+    $x0 = [int]($Bitmap.Width * 0.82)
+    $x1 = [int]($Bitmap.Width * 0.94)
+    $y0 = [int]($Bitmap.Height * 0.20)
+    $y1 = [int]($Bitmap.Height * 0.34)
+    $columns = 0
+    for ($x = $x0; $x -le $x1; $x += 2) { $columns++ }
+    if ($columns -lt 20) { return $unknown }
+
+    $rowThreshold = [int][math]::Ceiling($columns * 0.45)
+    $hits = @{ RUN=0; HOLD=0; IDLE=0; ALARM=0 }
+    $maximum = @{ RUN=0; HOLD=0; IDLE=0; ALARM=0 }
+
+    for ($y = $y0; $y -le $y1; $y += 2) {
+        $counts = @{ RUN=0; HOLD=0; IDLE=0; ALARM=0 }
+        for ($x = $x0; $x -le $x1; $x += 2) {
+            $color = $Bitmap.GetPixel($x, $y)
+            $red = [int]$color.R
+            $green = [int]$color.G
+            $blue = [int]$color.B
+
+            if ($green -ge 140 -and $green -ge ($red * 1.35) -and $green -ge ($blue * 1.35)) {
+                $counts.RUN++
+            }
+            if ($red -ge 140 -and $green -ge 100 -and $blue -lt 130 -and [math]::Abs($red - $green) -le 130) {
+                $counts.HOLD++
+            }
+            if ($red -ge 140 -and $red -ge ($green * 1.35) -and $red -ge ($blue * 1.35)) {
+                $counts.ALARM++
+            }
+            $brightest = [math]::Max($red, [math]::Max($green, $blue))
+            $darkest = [math]::Min($red, [math]::Min($green, $blue))
+            if ($red -ge 170 -and $green -ge 170 -and $blue -ge 170 -and ($brightest - $darkest) -le 55) {
+                $counts.IDLE++
+            }
+        }
+
+        foreach ($name in @('RUN','HOLD','IDLE','ALARM')) {
+            if ($counts[$name] -gt $maximum[$name]) { $maximum[$name] = $counts[$name] }
+            if ($counts[$name] -ge $rowThreshold) { $hits[$name]++ }
+        }
+    }
+
+    $candidate = $hits.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First 1
+    if ($null -eq $candidate -or [int]$candidate.Value -lt 4) { return $unknown }
+    $state = [string]$candidate.Name
+    if ([int]$maximum[$state] -lt [int][math]::Ceiling($columns * 0.55)) { return $unknown }
+
+    return [pscustomobject][ordered]@{
+        State = $state
+        Confidence = [math]::Round(([double]$maximum[$state] / $columns), 3)
+        MatchingRows = [int]$candidate.Value
+    }
+}
+
+function Get-InectraUiState {
+    param([System.Diagnostics.Process]$Process)
+
+    $result = [ordered]@{ State='UNKNOWN'; Source='INECTRA_UI_BUTTON'; Confidence=0.0; MatchingRows=0 }
+    if ($null -eq $Process -or -not ([System.Management.Automation.PSTypeName]'InectraMonitor.UiNative').Type) {
+        return [pscustomobject]$result
+    }
+
+    try {
+        [IntPtr]$handle = $Process.MainWindowHandle
+        if ($handle -eq [IntPtr]::Zero) { return [pscustomobject]$result }
+        $rect = New-Object InectraMonitor.UiRect
+        if (-not [InectraMonitor.UiNative]::GetWindowRect($handle, [ref]$rect)) { return [pscustomobject]$result }
+        $width = $rect.Right - $rect.Left
+        $height = $rect.Bottom - $rect.Top
+        if ($width -lt 800 -or $height -lt 500) { return [pscustomobject]$result }
+
+        $bitmap = New-Object System.Drawing.Bitmap($width, $height, [Drawing.Imaging.PixelFormat]::Format24bppRgb)
+        $graphics = [Drawing.Graphics]::FromImage($bitmap)
+        $printed = $false
+        $hdc = [IntPtr]::Zero
+        try {
+            $hdc = $graphics.GetHdc()
+            $printed = [InectraMonitor.UiNative]::PrintWindow($handle, $hdc, 2)
+        }
+        finally {
+            if ($hdc -ne [IntPtr]::Zero) { $graphics.ReleaseHdc($hdc) }
+            $graphics.Dispose()
+        }
+
+        try {
+            if ($printed) {
+                $measured = Measure-InectraUiButton $bitmap
+                if ($measured.State -ne 'UNKNOWN') {
+                    $result.State = $measured.State
+                    $result.Source = 'INECTRA_UI_BUTTON_PRINTWINDOW'
+                    $result.Confidence = $measured.Confidence
+                    $result.MatchingRows = $measured.MatchingRows
+                    return [pscustomobject]$result
+                }
+            }
+        }
+        finally { $bitmap.Dispose() }
+
+        # Screen capture is a safe fallback only while INECTRA is foreground;
+        # otherwise an overlapping window could be mistaken for the button.
+        if (-not [InectraMonitor.UiNative]::IsIconic($handle) -and [InectraMonitor.UiNative]::GetForegroundWindow() -eq $handle) {
+            $screenBitmap = New-Object System.Drawing.Bitmap($width, $height, [Drawing.Imaging.PixelFormat]::Format24bppRgb)
+            $screenGraphics = [Drawing.Graphics]::FromImage($screenBitmap)
+            try {
+                $screenGraphics.CopyFromScreen($rect.Left, $rect.Top, 0, 0, $screenBitmap.Size, [Drawing.CopyPixelOperation]::SourceCopy)
+                $measured = Measure-InectraUiButton $screenBitmap
+                if ($measured.State -ne 'UNKNOWN') {
+                    $result.State = $measured.State
+                    $result.Source = 'INECTRA_UI_BUTTON_SCREEN'
+                    $result.Confidence = $measured.Confidence
+                    $result.MatchingRows = $measured.MatchingRows
+                }
+            }
+            finally {
+                $screenGraphics.Dispose()
+                $screenBitmap.Dispose()
+            }
+        }
+    }
+    catch {
+        Write-InternalLog ('UI state detection failed: ' + $_.Exception.Message)
+    }
+    return [pscustomobject]$result
 }
 
 function Save-JsonAtomic {
@@ -116,6 +305,7 @@ function Get-DefaultState {
         CycleStartIso = ''
         ControllerState = ''
         ControllerObservedIso = ''
+        ObservedStateSource = ''
         SpindleState = ''
         LogInitialized = $false
         LogOffset = 0
@@ -176,6 +366,10 @@ function Get-InectraSnapshot {
             TaskTicks = 0
             CpuSeconds = 0
             WorkingSetMB = 0
+            UiState = 'UNKNOWN'
+            UiStateSource = ''
+            UiStateConfidence = 0.0
+            UiStateMatchingRows = 0
         }
     }
 
@@ -185,6 +379,7 @@ function Get-InectraSnapshot {
     try { $title = [string]$process.MainWindowTitle } catch {}
     try { $cpuSeconds = [math]::Round($process.TotalProcessorTime.TotalSeconds, 3) } catch {}
     try { $workingSetMB = [math]::Round($process.WorkingSet64 / 1MB, 2) } catch {}
+    $uiState = Get-InectraUiState $process
     $titleProgram = ($title -replace '\s+-\s+Inectra CNC Visualizer\s*$','').Trim()
     if ($titleProgram -eq 'Inectra CNC Visualizer') { $titleProgram = '' }
 
@@ -227,6 +422,15 @@ function Get-InectraSnapshot {
         }
     }
 
+    # The program path is not a reliable machine identity: operators may load
+    # a program from another station's folder. Keep the product/program path,
+    # but bind accounting and monitoring to the physical CNC computer.
+    $fixedIdentity = Get-FixedMachineIdentity
+    if ($null -ne $fixedIdentity) {
+        $machineName = [string]$fixedIdentity.Name
+        $machineFolder = [string]$fixedIdentity.Folder
+    }
+
     $signature = if ($normalizedPath) { $normalizedPath.ToLowerInvariant() } else { $titleProgram.ToLowerInvariant() }
     return [pscustomobject][ordered]@{
         ProcessRunning = $true
@@ -241,6 +445,10 @@ function Get-InectraSnapshot {
         TaskTicks = $taskTicks
         CpuSeconds = $cpuSeconds
         WorkingSetMB = $workingSetMB
+        UiState = [string]$uiState.State
+        UiStateSource = [string]$uiState.Source
+        UiStateConfidence = [double]$uiState.Confidence
+        UiStateMatchingRows = [int]$uiState.MatchingRows
     }
 }
 
@@ -409,12 +617,19 @@ function Read-NewControllerSignals {
 }
 
 function Close-ActiveCycle {
-    param([string]$Event, [string]$Reason, [string]$EventTimeIso, [object]$Snapshot)
+    param(
+        [string]$Event,
+        [string]$Reason,
+        [string]$EventTimeIso,
+        [object]$Snapshot,
+        [string]$SignalSource = 'INECTRA_CONTROLLER_LOG',
+        [string]$Confidence = 'OBSERVED_LOG'
+    )
     if (-not [string]$State.CycleId) { return }
     $end = [DateTimeOffset]::Now
     try { $end = [DateTimeOffset]::Parse($EventTimeIso) } catch {}
     $duration = Get-DurationSeconds ([string]$State.CycleStartIso) $end
-    Add-ClientEvent -Event $Event -Confidence 'OBSERVED_LOG' -SignalSource 'INECTRA_CONTROLLER_LOG' -Reason $Reason -DurationSeconds $duration -Snapshot $Snapshot -EventTimeIso $EventTimeIso
+    Add-ClientEvent -Event $Event -Confidence $Confidence -SignalSource $SignalSource -Reason $Reason -DurationSeconds $duration -Snapshot $Snapshot -EventTimeIso $EventTimeIso
     $State.CycleId = ''
     $State.CycleStartIso = ''
 }
@@ -429,41 +644,51 @@ function Handle-ControllerSignal {
         return
     }
 
+    $signalSource = 'INECTRA_CONTROLLER_LOG'
+    if ($null -ne $Signal.PSObject.Properties['Source'] -and [string]$Signal.Source) {
+        $signalSource = [string]$Signal.Source
+    }
+    $confidence = if ($signalSource -like 'INECTRA_UI_BUTTON*') { 'OBSERVED_UI' } else { 'OBSERVED_LOG' }
+    $reasonPrefix = if ($signalSource -like 'INECTRA_UI_BUTTON*') { 'ui_button' } else { 'controller' }
     $previous = [string]$State.ControllerState
-    $current = [string]$Signal.Value
+    $current = ([string]$Signal.Value).ToUpperInvariant()
     $State.ControllerState = $current
     $State.ControllerObservedIso = $Signal.TimestampIso
+    $State.ObservedStateSource = $signalSource
 
     if ($current -eq 'RUN') {
         if (-not [string]$State.CycleId) {
             $State.CycleId = [guid]::NewGuid().ToString('N')
             $State.CycleStartIso = $Signal.TimestampIso
-            Add-ClientEvent -Event 'CYCLE_STARTED' -Confidence 'OBSERVED_LOG' -SignalSource 'INECTRA_CONTROLLER_LOG' -Reason 'controller_run' -Snapshot $Snapshot -EventTimeIso $Signal.TimestampIso
+            Add-ClientEvent -Event 'CYCLE_STARTED' -Confidence $confidence -SignalSource $signalSource -Reason ($reasonPrefix + '_run') -Snapshot $Snapshot -EventTimeIso $Signal.TimestampIso
         }
         elseif ($previous -like 'HOLD*') {
-            Add-ClientEvent -Event 'CYCLE_RESUMED' -Confidence 'OBSERVED_LOG' -SignalSource 'INECTRA_CONTROLLER_LOG' -Reason 'controller_run_after_hold' -Snapshot $Snapshot -EventTimeIso $Signal.TimestampIso
+            Add-ClientEvent -Event 'CYCLE_RESUMED' -Confidence $confidence -SignalSource $signalSource -Reason ($reasonPrefix + '_run_after_hold') -Snapshot $Snapshot -EventTimeIso $Signal.TimestampIso
         }
         return
     }
 
     if ($current -like 'HOLD*' -and [string]$State.CycleId) {
-        Add-ClientEvent -Event 'CYCLE_PAUSED' -Confidence 'OBSERVED_LOG' -SignalSource 'INECTRA_CONTROLLER_LOG' -Reason $current -Snapshot $Snapshot -EventTimeIso $Signal.TimestampIso
+        if ($previous -notlike 'HOLD*') {
+            Add-ClientEvent -Event 'CYCLE_PAUSED' -Confidence $confidence -SignalSource $signalSource -Reason ($reasonPrefix + '_' + $current.ToLowerInvariant()) -Snapshot $Snapshot -EventTimeIso $Signal.TimestampIso
+        }
         return
     }
 
     if ($current -eq 'IDLE') {
-        Close-ActiveCycle -Event 'CYCLE_COMPLETED' -Reason 'controller_idle_after_run' -EventTimeIso $Signal.TimestampIso -Snapshot $Snapshot
+        Close-ActiveCycle -Event 'CYCLE_COMPLETED' -Reason ($reasonPrefix + '_idle_after_run') -EventTimeIso $Signal.TimestampIso -Snapshot $Snapshot -SignalSource $signalSource -Confidence $confidence
         return
     }
 
     if ($current -eq 'ALARM') {
-        Close-ActiveCycle -Event 'CYCLE_ABORTED' -Reason 'controller_alarm' -EventTimeIso $Signal.TimestampIso -Snapshot $Snapshot
+        Close-ActiveCycle -Event 'CYCLE_ABORTED' -Reason ($reasonPrefix + '_alarm') -EventTimeIso $Signal.TimestampIso -Snapshot $Snapshot -SignalSource $signalSource -Confidence $confidence
     }
 }
 
 function Get-ObservedState {
     param([object]$Snapshot)
     if (-not $Snapshot.ProcessRunning) { return 'APP_OFF' }
+    if ([string]$Snapshot.UiState -in @('RUN','HOLD','IDLE','ALARM')) { return [string]$Snapshot.UiState }
     $fresh = $false
     if ([string]$State.ControllerObservedIso) {
         try {
@@ -527,6 +752,11 @@ function Write-Heartbeat {
         ObservedState = Get-ObservedState $Snapshot
         ControllerState = [string]$State.ControllerState
         ControllerObservedIso = [string]$State.ControllerObservedIso
+        ObservedStateSource = [string]$State.ObservedStateSource
+        UiState = [string]$Snapshot.UiState
+        UiStateSource = [string]$Snapshot.UiStateSource
+        UiStateConfidence = [double]$Snapshot.UiStateConfidence
+        UiStateMatchingRows = [int]$Snapshot.UiStateMatchingRows
         SpindleState = [string]$State.SpindleState
         Product = $Snapshot.Product
         Program = $Snapshot.Program
@@ -655,8 +885,111 @@ function Show-Status {
         Program = $snapshot.Program
         ControllerState = $State.ControllerState
         ControllerObservedIso = $State.ControllerObservedIso
+        ObservedState = Get-ObservedState $snapshot
+        ObservedStateSource = $State.ObservedStateSource
+        UiState = $snapshot.UiState
+        UiStateSource = $snapshot.UiStateSource
+        UiStateConfidence = $snapshot.UiStateConfidence
         LocalData = $DataRoot
     } | Format-List
+}
+
+function Sync-UiObserverFile {
+    param([string]$LocalPath, [string]$RemotePath)
+    if (-not (Test-Path -LiteralPath $LocalPath)) { return }
+    $temporary = $RemotePath + ('.ui.{0}.tmp' -f $PID)
+    Copy-Item -LiteralPath $LocalPath -Destination $temporary -Force -ErrorAction Stop
+    Move-Item -LiteralPath $temporary -Destination $RemotePath -Force -ErrorAction Stop
+}
+
+function Invoke-UiObserver {
+    $mutex = New-Object Threading.Mutex($false, ('Local\InectraProductionUiObserver-' + $env:USERNAME))
+    if (-not $mutex.WaitOne(0, $false)) { return }
+    $PID | Set-Content -LiteralPath $UiObserverPidPath -Encoding ASCII
+    $lastTelemetry = [DateTimeOffset]::MinValue
+    $lastSync = [DateTimeOffset]::MinValue
+    try {
+        while ($true) {
+            try {
+                $snapshot = Get-InectraSnapshot
+                $now = [DateTimeOffset]::Now
+                $observedState = if (-not $snapshot.ProcessRunning) { 'APP_OFF' } else { [string]$snapshot.UiState }
+                $heartbeat = [ordered]@{
+                    TimestampIso = $now.ToString('o')
+                    Computer = $Computer
+                    IPv4 = $IPv4
+                    MachineName = $snapshot.MachineName
+                    MachineFolder = $snapshot.MachineFolder
+                    InectraRunning = [bool]$snapshot.ProcessRunning
+                    ObservedState = $observedState
+                    ObservedStateSource = [string]$snapshot.UiStateSource
+                    UiState = [string]$snapshot.UiState
+                    UiStateSource = [string]$snapshot.UiStateSource
+                    UiStateConfidence = [double]$snapshot.UiStateConfidence
+                    UiStateMatchingRows = [int]$snapshot.UiStateMatchingRows
+                    Product = $snapshot.Product
+                    Program = $snapshot.Program
+                    FullPath = $snapshot.FullPath
+                    ClientVersion = $ClientVersion
+                }
+                Save-JsonAtomic $heartbeat $UiHeartbeatPath
+
+                $telemetryDue = ($now - $lastTelemetry).TotalSeconds -ge [int]$Config.UiTelemetrySeconds
+                $uiStateKnown = [string]$snapshot.UiState -in @('RUN','HOLD','IDLE','ALARM')
+                if ($telemetryDue -and ($uiStateKnown -or -not $snapshot.ProcessRunning)) {
+                    $row = [pscustomobject][ordered]@{
+                        TimestampIso = $now.ToString('o')
+                        Computer = $Computer
+                        IPv4 = $IPv4
+                        MachineName = $snapshot.MachineName
+                        MachineFolder = $snapshot.MachineFolder
+                        InectraRunning = [bool]$snapshot.ProcessRunning
+                        ObservedState = $observedState
+                        ControllerState = $observedState
+                        ControllerEvidenceAgeSeconds = 0
+                        SpindleState = ''
+                        Product = $snapshot.Product
+                        Program = $snapshot.Program
+                        Operation = Get-Operation $snapshot.Program $snapshot.FullPath
+                        FullPath = $snapshot.FullPath
+                        ProcessCpuSeconds = $snapshot.CpuSeconds
+                        WorkingSetMB = $snapshot.WorkingSetMB
+                        ControllerLogLength = 0
+                        ClientVersion = $ClientVersion
+                    }
+                    $telemetryPath = Join-Path $TelemetryDir ('ui_telemetry_{0}_{1}.csv' -f $Computer, $now.ToString('yyyy-MM-dd'))
+                    if (Test-Path -LiteralPath $telemetryPath) {
+                        $row | Export-Csv -LiteralPath $telemetryPath -Delimiter ';' -NoTypeInformation -Encoding UTF8 -Append
+                    }
+                    else {
+                        $row | Export-Csv -LiteralPath $telemetryPath -Delimiter ';' -NoTypeInformation -Encoding UTF8
+                    }
+                    $lastTelemetry = $now
+                }
+
+                if (($now - $lastSync).TotalSeconds -ge [int]$Config.UiSyncSeconds) {
+                    $machineDir = Join-Path ([string]$Config.CentralRoot) $Computer
+                    New-Item -ItemType Directory -Path $machineDir -Force -ErrorAction Stop | Out-Null
+                    Sync-UiObserverFile $UiHeartbeatPath (Join-Path $machineDir 'ui-heartbeat.json')
+                    foreach ($file in @(Get-ChildItem -LiteralPath $TelemetryDir -File -Filter 'ui_telemetry_*.csv' -ErrorAction SilentlyContinue)) {
+                        Sync-UiObserverFile $file.FullName (Join-Path $machineDir $file.Name)
+                    }
+                    $lastSync = $now
+                }
+            }
+            catch { Write-InternalLog ('UI observer loop error: ' + $_.Exception.ToString()) }
+            Start-Sleep -Seconds ([int]$Config.PollSeconds)
+        }
+    }
+    finally {
+        try { $mutex.ReleaseMutex() } catch {}
+        $mutex.Dispose()
+    }
+}
+
+if ($Mode -eq 'UiObserve') {
+    Invoke-UiObserver
+    exit 0
 }
 
 if ($Mode -eq 'Status') {
@@ -679,6 +1012,14 @@ try {
             Process-Snapshot $snapshot
             foreach ($signal in @(Read-NewControllerSignals)) {
                 Handle-ControllerSignal $signal $snapshot
+            }
+            if ([string]$snapshot.UiState -in @('RUN','HOLD','IDLE','ALARM')) {
+                Handle-ControllerSignal ([pscustomobject]@{
+                    Kind = 'STATE'
+                    Value = [string]$snapshot.UiState
+                    TimestampIso = [DateTimeOffset]::Now.ToString('o')
+                    Source = [string]$snapshot.UiStateSource
+                }) $snapshot
             }
 
             $now = [DateTimeOffset]::Now
