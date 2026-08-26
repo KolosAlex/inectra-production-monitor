@@ -7,7 +7,7 @@
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
-$ServerVersion = '2.3.0'
+$ServerVersion = '2.4.0'
 $InstallRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 if (-not $ConfigPath) { $ConfigPath = Join-Path $InstallRoot 'server-config.json' }
 $GcodeModulePath = Join-Path $InstallRoot 'GcodeAnalysis.psm1'
@@ -840,6 +840,86 @@ function Build-RussianDailyStats {
     return @($output | Sort-Object @{Expression='Дата';Descending=$true},'Станок','Изделие')
 }
 
+function Build-RussianBriefReport {
+    param([object[]]$Rows)
+    return @($Rows | Where-Object {
+        (Convert-ToDouble (Get-PropertyValue $_ 'Работа, ч (число)' 0)) -gt 0 -or
+        (Convert-ToDouble (Get-PropertyValue $_ 'Простой, ч (число)' 0)) -gt 0 -or
+        (Convert-ToDouble (Get-PropertyValue $_ 'Изделия, шт' 0)) -gt 0
+    } | ForEach-Object {
+        [pscustomobject][ordered]@{
+            'Дата' = $_.'Дата'
+            'День недели' = $_.'День недели'
+            'Станок' = $_.'Станок'
+            'Изделие' = $_.'Изделие'
+            'Общее время изготовления' = $_.'Работа'
+            'Простой' = $_.'Простой всего'
+            'Количество, шт' = $(if ((Convert-ToDouble $_.'Изделия, шт') -gt 0) { [int](Convert-ToDouble $_.'Изделия, шт') } else { $null })
+        }
+    } | Sort-Object @{Expression='Дата';Descending=$true},'Станок','Изделие')
+}
+
+function Build-RussianDailySummary {
+    param([object[]]$Rows)
+    return @($Rows | Where-Object {
+        (Convert-ToDouble (Get-PropertyValue $_ 'Работа, ч (число)' 0)) -gt 0 -or
+        (Convert-ToDouble (Get-PropertyValue $_ 'Простой, ч (число)' 0)) -gt 0 -or
+        (Convert-ToDouble (Get-PropertyValue $_ 'Изделия, шт' 0)) -gt 0
+    } | ForEach-Object {
+        [pscustomobject][ordered]@{
+            'Дата' = $_.'Дата'
+            'День недели' = $_.'День недели'
+            'Станок' = $_.'Станок'
+            'Изделие' = $_.'Изделие'
+            'Отработано' = $_.'Работа'
+            'Простой' = $_.'Простой всего'
+            'Количество, шт' = $(if ((Convert-ToDouble $_.'Изделия, шт') -gt 0) { [int](Convert-ToDouble $_.'Изделия, шт') } else { $null })
+            'Метраж, м2' = $(if ((Convert-ToDouble $_.'Готовая площадь, м2') -gt 0) { Convert-ToDouble $_.'Готовая площадь, м2' } else { $null })
+            'Объём, м3' = $(if ((Convert-ToDouble $_.'Готовый объём, м3') -gt 0) { Convert-ToDouble $_.'Готовый объём, м3' } else { $null })
+            'Отработано, ч (число)' = $_.'Работа, ч (число)'
+            'Простой, ч (число)' = $_.'Простой, ч (число)'
+        }
+    } | Sort-Object @{Expression='Дата';Descending=$true},'Станок','Изделие')
+}
+
+function Get-RussianMonthLabel {
+    param([string]$MonthKey)
+    try {
+        $date = [datetime]::ParseExact(($MonthKey + '-01'), 'yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)
+        return $date.ToString('MMMM yyyy', [Globalization.CultureInfo]::GetCultureInfo('ru-RU'))
+    }
+    catch { return $MonthKey }
+}
+
+function Build-RussianMonthlySummary {
+    param([object[]]$Rows)
+    $output = New-Object System.Collections.Generic.List[object]
+    foreach ($group in @($Rows | Group-Object { ([string]$_.'Дата').Substring(0,7) + '|' + [string]$_.'Станок' + '|' + [string]$_.'Изделие' })) {
+        $items = @($group.Group)
+        $monthKey = ([string]$items[0].'Дата').Substring(0,7)
+        $workHours = Sum-Property $items 'Работа, ч (число)'
+        $downtimeHours = Sum-Property $items 'Простой, ч (число)'
+        $quantity = [int](Sum-Property $items 'Изделия, шт')
+        $area = [math]::Round((Sum-Property $items 'Готовая площадь, м2'), 3)
+        $volume = [math]::Round((Sum-Property $items 'Готовый объём, м3'), 5)
+        if ($workHours -le 0 -and $downtimeHours -le 0 -and $quantity -le 0 -and $area -le 0 -and $volume -le 0) { continue }
+        $output.Add([pscustomobject][ordered]@{
+            'Месяц' = Get-RussianMonthLabel $monthKey
+            'Период' = $monthKey
+            'Станок' = $items[0].'Станок'
+            'Изделие' = $items[0].'Изделие'
+            'Отработано' = Format-RussianDuration ($workHours * 3600.0)
+            'Простой' = Format-RussianDuration ($downtimeHours * 3600.0)
+            'Количество, шт' = $(if ($quantity -gt 0) { $quantity } else { $null })
+            'Метраж, м2' = $(if ($area -gt 0) { $area } else { $null })
+            'Объём, м3' = $(if ($volume -gt 0) { $volume } else { $null })
+            'Отработано, ч (число)' = $(if ($workHours -gt 0) { [math]::Round($workHours, 3) } else { $null })
+            'Простой, ч (число)' = $(if ($downtimeHours -gt 0) { [math]::Round($downtimeHours, 3) } else { $null })
+        })
+    }
+    return @($output | Sort-Object @{Expression='Период';Descending=$true},'Станок','Изделие')
+}
+
 function Build-UnconfiguredProducts {
     param([object[]]$Intervals)
     $output = New-Object System.Collections.Generic.List[object]
@@ -1099,6 +1179,12 @@ function Invoke-ReportBuild {
     $russianDaily = @(Build-RussianDailyStats $intervals $daily)
     Export-CsvSafe $russianDaily (Join-Path $ReportsRoot 'Статистика_по_изделиям_данные.csv')
     Export-CsvSafe $russianDaily (Join-Path $ReportsRoot 'Статистика_по_изделиям.csv')
+    $briefReport = @(Build-RussianBriefReport $russianDaily)
+    $dailySummaryReport = @(Build-RussianDailySummary $russianDaily)
+    $monthlySummaryReport = @(Build-RussianMonthlySummary $russianDaily)
+    Export-CsvSafe $briefReport (Join-Path $ReportsRoot 'Краткий_отчёт.csv')
+    Export-CsvSafe $dailySummaryReport (Join-Path $ReportsRoot 'Сводка_по_дням.csv')
+    Export-CsvSafe $monthlySummaryReport (Join-Path $ReportsRoot 'Сводка_за_месяц.csv')
     $excelBuilder = Join-Path $InstallRoot 'Build-ExcelReport.ps1'
     if (Test-Path -LiteralPath $excelBuilder) {
         try {
@@ -1121,6 +1207,8 @@ function Invoke-ReportBuild {
         TelemetryIntervalCount = $intervals.Count
         RussianDailyRowCount = $russianDaily.Count
         RussianProgramRowCount = $russianPrograms.Count
+        BriefReportRowCount = $briefReport.Count
+        MonthlySummaryRowCount = $monthlySummaryReport.Count
         UnconfiguredProductCount = $unconfiguredProducts.Count
         OutputRoot = $OutputRoot
     }

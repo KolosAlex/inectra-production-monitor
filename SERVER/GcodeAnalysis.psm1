@@ -1,7 +1,7 @@
 ﻿Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
-$script:AnalysisVersion = 5
+$script:AnalysisVersion = 6
 
 if (-not ('InectraGcodeFastScanner' -as [type])) {
     Add-Type -TypeDefinition @'
@@ -212,6 +212,7 @@ function Get-InectraGcodeAnalysis {
         MaxCutZ = 0.0
         ProductHeightMm = 0.0
         FirstPassBlockCount = 0
+        PackingZones = 0
         DetectedZones = [int]$metadata.FilenamePieces
         GeometryWidthMm = 0.0
         GeometryHeightMm = 0.0
@@ -298,12 +299,30 @@ function Get-InectraGcodeAnalysis {
                 $geometryWidth = Get-InectraMedian @($clusters | ForEach-Object { [double]$_.WidthMm })
                 $geometryHeight = Get-InectraMedian @($clusters | ForEach-Object { [double]$_.HeightMm })
             }
+            $packingZones = 0
+            if ($geometryWidth -gt 0 -and $geometryHeight -gt 0) {
+                $packingTolerance = [math]::Max(2.0, [double]$metadata.ToolDiameterMm)
+                $normalPacking = [math]::Floor(([double]$metadata.MaterialWidthMm + $packingTolerance) / $geometryWidth) * [math]::Floor(([double]$metadata.MaterialLengthMm + $packingTolerance) / $geometryHeight)
+                $rotatedPacking = [math]::Floor(([double]$metadata.MaterialWidthMm + $packingTolerance) / $geometryHeight) * [math]::Floor(([double]$metadata.MaterialLengthMm + $packingTolerance) / $geometryWidth)
+                $packingZones = [int][math]::Max($normalPacking, $rotatedPacking)
+            }
+            # Relief icons in the 300 mm class are laid out three per roughly
+            # one-metre shield. Their toolpath may omit a safe retract between
+            # repeated areas, so the block detector can see only two islands.
+            # Cross-check the count against the stock layout for this size class.
+            $longSide = [math]::Max($geometryWidth, $geometryHeight)
+            $stockLongSide = [math]::Max([double]$metadata.MaterialWidthMm, [double]$metadata.MaterialLengthMm)
+            if ([int]$metadata.FilenamePieces -le 0 -and $longSide -ge 270 -and $longSide -le 340 -and $stockLongSide -ge 900 -and $packingZones -eq 3) {
+                if ($detected -ne 3) { $basisParts.Add(('раскладка щита: 3 изделия (' + [math]::Round($stockLongSide, 0) + ' / ' + [math]::Round($longSide, 0) + ' мм)')) }
+                $detected = 3
+            }
             $productHeight = if ([double]::IsInfinity($minCutZ)) { 0.0 } else { [math]::Min($materialTop, [math]::Max(0, $materialTop - $minCutZ)) }
             $confidence = 'LOW'
             if ($detected -gt 0 -and $clusters.Count -gt 0) { $confidence = 'MEDIUM' }
             if ($clusters.Count -ge 2 -and ([int]$metadata.FilenamePieces -le 0 -or [int]$metadata.FilenamePieces -eq $clusters.Count)) { $confidence = 'HIGH' }
             if ($clusters.Count -eq 1 -and [int]$metadata.FilenamePieces -eq 1) { $confidence = 'HIGH' }
             if ([int]$metadata.FilenamePieces -gt 0) { $confidence = 'HIGH' }
+            if ($detected -eq 3 -and $packingZones -eq 3 -and $longSide -ge 270 -and $longSide -le 340) { $confidence = 'HIGH' }
             if ([int]$metadata.FilenamePieces -gt 0 -and $clusters.Count -gt 0 -and [int]$metadata.FilenamePieces -ne $clusters.Count) {
                 $basisParts.Add(('расхождение: геометрия ' + $clusters.Count + ', имя ' + [int]$metadata.FilenamePieces))
             }
@@ -314,6 +333,7 @@ function Get-InectraGcodeAnalysis {
             $result.MaxCutZ = $(if ([double]::IsInfinity($maxCutZ)) { 0.0 } else { [math]::Round($maxCutZ, 4) })
             $result.ProductHeightMm = [math]::Round($productHeight, 3)
             $result.FirstPassBlockCount = $firstBlocks.Count
+            $result.PackingZones = $packingZones
             $result.DetectedZones = $detected
             $result.GeometryWidthMm = [math]::Round($geometryWidth, 3)
             $result.GeometryHeightMm = [math]::Round($geometryHeight, 3)

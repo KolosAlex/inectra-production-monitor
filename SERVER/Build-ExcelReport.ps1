@@ -80,11 +80,11 @@ function Add-ReportSheet {
         if ($columnRange.ColumnWidth -lt 10) { $columnRange.ColumnWidth = 10 }
         $title = $Columns[$column - 1]
         $dataColumnRange = $sheet.Range($sheet.Cells.Item(2,$column), $sheet.Cells.Item($rows.Count + 1,$column))
-        if ($title -in @('Дата','Date')) { $dataColumnRange.NumberFormatLocal = 'гггг-мм-дд' }
+        if ($title -in @('Дата','Date')) { $dataColumnRange.NumberFormatLocal = 'дд.мм.гггг' }
         elseif ($title -match '(?i)ч \(число\)') { $dataColumnRange.NumberFormatLocal = '0,000' }
         elseif ($title -match '(?i)(,\s*мм$|м2$|м3$|шт/ч$)') { $dataColumnRange.NumberFormatLocal = '0,000' }
-        if ($title -match '^Работа$') { $columnRange.Interior.Color = 0xD9EAD3 }
-        elseif ($title -match '^Простой всего$|Пауза') { $columnRange.Interior.Color = 0xFFF2CC }
+        if ($title -match '^Работа$|^Отработано$|^Общее время изготовления$') { $columnRange.Interior.Color = 0xD9EAD3 }
+        elseif ($title -match '^Простой$|^Простой всего$|Пауза') { $columnRange.Interior.Color = 0xFFF2CC }
         elseif ($title -match 'Ожидание') { $columnRange.Interior.Color = 0xE7E6E6 }
         elseif ($title -match 'Авария') { $columnRange.Interior.Color = 0xF4CCCC }
     }
@@ -109,6 +109,9 @@ try {
     while ($workbook.Worksheets.Count -gt 1) { $workbook.Worksheets.Item($workbook.Worksheets.Count).Delete() }
     $blankSheet = $workbook.Worksheets.Item(1)
 
+    [void](Add-ReportSheet $workbook 'Краткий отчёт' (Join-Path $ReportsRoot 'Краткий_отчёт.csv'))
+    [void](Add-ReportSheet $workbook 'Сводка по дням' (Join-Path $ReportsRoot 'Сводка_по_дням.csv'))
+    [void](Add-ReportSheet $workbook 'За месяц' (Join-Path $ReportsRoot 'Сводка_за_месяц.csv'))
     [void](Add-ReportSheet $workbook 'Изделия' (Join-Path $ReportsRoot 'Статистика_по_изделиям.csv'))
     [void](Add-ReportSheet $workbook 'Операции' (Join-Path $ReportsRoot 'Время_по_УП.csv'))
     $downtimeColumns = @('Дата','День недели','Станок','Работа','Простой всего','Пауза (жёлтая)','Ожидание (белая)','Авария (красная)','Инектра выключена','Нет сигнала','Работа, ч (число)','Простой, ч (число)','Пауза, ч (число)','Ожидание, ч (число)','Авария, ч (число)')
@@ -118,6 +121,9 @@ try {
     $method.Name = 'Методика'
     $methodData = @(
         @('ИНЕКТРА — методика расчёта',''),
+        @('Краткий отчёт','Дата, станок, изделие, общее время изготовления, простой и количество без детализации по УП.'),
+        @('Сводка по дням','Отработанное время, простой, количество, метраж и объём по каждому изделию за день.'),
+        @('За месяц','Сумма отработанного времени, простоя, количества, метража и объёма за календарный месяц.'),
         @('Работа','Только зелёная кнопка «Работа»; состояние RUN подтверждено интерфейсом Инектры.'),
         @('Пауза','Жёлтая кнопка HOLD/PAUSE.'),
         @('Ожидание','Белое состояние READY/IDLE/STOP — подтверждённый простой.'),
@@ -146,9 +152,9 @@ try {
     $method.Rows.AutoFit() | Out-Null
     $method.Application.ActiveWindow.DisplayGridlines = $false
 
-    $workbook.Worksheets.Item('Изделия').Move($workbook.Worksheets.Item(1))
-    $workbook.Worksheets.Item('Операции').Move($workbook.Worksheets.Item('Методика'))
-    $workbook.Worksheets.Item('Простои').Move($workbook.Worksheets.Item('Методика'))
+    foreach ($sheetName in @('Методика','Простои','Операции','Изделия','За месяц','Сводка по дням','Краткий отчёт')) {
+        $workbook.Worksheets.Item($sheetName).Move($workbook.Worksheets.Item(1))
+    }
     $blankSheet.Delete()
     $workbook.Worksheets.Item('Изделия').Activate()
     $workbook.SaveAs($temporaryPath, 51)
