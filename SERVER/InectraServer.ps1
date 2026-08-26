@@ -7,7 +7,7 @@
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
-$ServerVersion = '2.4.0'
+$ServerVersion = '2.4.1'
 $InstallRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 if (-not $ConfigPath) { $ConfigPath = Join-Path $InstallRoot 'server-config.json' }
 $GcodeModulePath = Join-Path $InstallRoot 'GcodeAnalysis.psm1'
@@ -305,7 +305,14 @@ function Get-ProjectAnalysis {
         $operationCode = Get-OperationName $file.Name $file.FullName ''
         if (-not $operationCodes.Contains($operationCode)) { $operationCodes.Add($operationCode) }
     }
-    $operations = @($operationCodes | Sort-Object { if ($operationOrder.ContainsKey($_)) { $operationOrder[$_] } else { 999 } } | ForEach-Object { Get-RussianOperationName $_ })
+    $orderedOperationCodes = @($operationCodes | Sort-Object { if ($operationOrder.ContainsKey($_)) { $operationOrder[$_] } else { 999 } })
+    $operations = @($orderedOperationCodes | ForEach-Object { Get-RussianOperationName $_ })
+    $completionCandidates = @($orderedOperationCodes | Where-Object { $_ -notin @('PREPARATION','ADDITIONAL','UNCLASSIFIED') })
+    $completionOperation = if ($completionCandidates.Count -gt 0) {
+        [string]$completionCandidates[-1]
+    }
+    elseif ($hasRoughing) { 'ROUGHING' }
+    else { 'FINISHING' }
     $result = [pscustomobject][ordered]@{
         ProjectRoot = $root
         ProjectName = Get-CleanLabel (Split-Path -Leaf $root)
@@ -313,6 +320,7 @@ function Get-ProjectAnalysis {
         HasRoughing = $hasRoughing
         DirectFinishingAnomaly = (-not $hasRoughing)
         OperationChain = $operations -join ' → '
+        CompletionOperation = $completionOperation
         Analysis = $analysis
     }
     $script:ProjectAnalysisCache[$key] = $result
@@ -422,10 +430,11 @@ function New-OperationRecord {
 
     $spindles = [int](Convert-ToDouble $machineRule.Spindles)
     if ($spindles -lt 1) { $spindles = 1 }
-    # A batch starts on the roughing cycle. All later files in the project
-    # inherit its quantity and geometry but must not increase production.
-    $isDirectFinishing = $null -ne $project -and [bool]$project.DirectFinishingAnomaly -and $operation -eq 'FINISHING'
-    $batches = if ($operation -eq 'ROUGHING' -or $isDirectFinishing) { 1 } else { 0 }
+    # All files in a project inherit quantity and geometry from the roughing
+    # program, but finished output is credited only when the project's last
+    # manufacturing operation completes (normally edge/fasonka).
+    $completionOperation = if ($null -ne $project -and [string]$project.CompletionOperation) { [string]$project.CompletionOperation } else { 'ROUGHING' }
+    $batches = if ($operation -eq $completionOperation) { 1 } else { 0 }
     $pieces = $batches * $piecesPerSpindle * $spindles
     $pieceArea = $widthMm * $lengthMm / 1000000.0
     $pieceVolume = $widthMm * $lengthMm * $productHeightMm / 1000000000.0
@@ -859,6 +868,31 @@ function Build-RussianBriefReport {
     } | Sort-Object @{Expression='Дата';Descending=$true},'Станок','Изделие')
 }
 
+function Build-RussianProductProgramSummary {
+    param([object[]]$Rows)
+    return @($Rows | Where-Object {
+        (Convert-ToDouble (Get-PropertyValue $_ 'Работа, ч (число)' 0)) -gt 0 -or
+        (Convert-ToDouble (Get-PropertyValue $_ 'Простой, ч (число)' 0)) -gt 0 -or
+        (Convert-ToDouble (Get-PropertyValue $_ 'Изделия, шт' 0)) -gt 0
+    } | ForEach-Object {
+        [pscustomobject][ordered]@{
+            'Дата' = $_.'Дата'
+            'День недели' = $_.'День недели'
+            'Станок' = $_.'Станок'
+            'Изделие' = $_.'Изделие'
+            'Подпрограмм, шт' = [int](Convert-ToDouble $_.'Подпрограмм, шт')
+            'Запусков УП' = [int](Convert-ToDouble $_.'Запусков УП')
+            'Работа' = $_.'Работа'
+            'Простой всего' = $_.'Простой всего'
+            'Пауза (жёлтая)' = $_.'Пауза (жёлтая)'
+            'Ожидание (белая)' = $_.'Ожидание (белая)'
+            'Готовых изделий, шт' = $(if ((Convert-ToDouble $_.'Изделия, шт') -gt 0) { [int](Convert-ToDouble $_.'Изделия, шт') } else { $null })
+            'Метраж, м2' = $(if ((Convert-ToDouble $_.'Готовая площадь, м2') -gt 0) { Convert-ToDouble $_.'Готовая площадь, м2' } else { $null })
+            'Объём, м3' = $(if ((Convert-ToDouble $_.'Готовый объём, м3') -gt 0) { Convert-ToDouble $_.'Готовый объём, м3' } else { $null })
+        }
+    } | Sort-Object @{Expression='Дата';Descending=$true},'Станок','Изделие')
+}
+
 function Build-RussianDailySummary {
     param([object[]]$Rows)
     return @($Rows | Where-Object {
@@ -1180,9 +1214,11 @@ function Invoke-ReportBuild {
     Export-CsvSafe $russianDaily (Join-Path $ReportsRoot 'Статистика_по_изделиям_данные.csv')
     Export-CsvSafe $russianDaily (Join-Path $ReportsRoot 'Статистика_по_изделиям.csv')
     $briefReport = @(Build-RussianBriefReport $russianDaily)
+    $productProgramSummary = @(Build-RussianProductProgramSummary $russianDaily)
     $dailySummaryReport = @(Build-RussianDailySummary $russianDaily)
     $monthlySummaryReport = @(Build-RussianMonthlySummary $russianDaily)
     Export-CsvSafe $briefReport (Join-Path $ReportsRoot 'Краткий_отчёт.csv')
+    Export-CsvSafe $productProgramSummary (Join-Path $ReportsRoot 'Итоги_УП_по_изделиям.csv')
     Export-CsvSafe $dailySummaryReport (Join-Path $ReportsRoot 'Сводка_по_дням.csv')
     Export-CsvSafe $monthlySummaryReport (Join-Path $ReportsRoot 'Сводка_за_месяц.csv')
     $excelBuilder = Join-Path $InstallRoot 'Build-ExcelReport.ps1'

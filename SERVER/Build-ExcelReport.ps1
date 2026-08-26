@@ -80,9 +80,13 @@ function Add-ReportSheet {
         if ($columnRange.ColumnWidth -lt 10) { $columnRange.ColumnWidth = 10 }
         $title = $Columns[$column - 1]
         $dataColumnRange = $sheet.Range($sheet.Cells.Item(2,$column), $sheet.Cells.Item($rows.Count + 1,$column))
-        if ($title -in @('Дата','Date')) { $dataColumnRange.NumberFormatLocal = 'дд.мм.гггг' }
+        if ($title -in @('Дата','Date')) {
+            $dataColumnRange.NumberFormatLocal = 'дд.мм.гггг'
+            if ($columnRange.ColumnWidth -lt 14) { $columnRange.ColumnWidth = 14 }
+        }
         elseif ($title -match '(?i)ч \(число\)') { $dataColumnRange.NumberFormatLocal = '0,000' }
-        elseif ($title -match '(?i)(,\s*мм$|м2$|м3$|шт/ч$)') { $dataColumnRange.NumberFormatLocal = '0,000' }
+        elseif ($title -match '(?i)м3$') { $dataColumnRange.NumberFormatLocal = '0,00000' }
+        elseif ($title -match '(?i)(,\s*мм$|м2$|шт/ч$)') { $dataColumnRange.NumberFormatLocal = '0,000' }
         if ($title -match '^Работа$|^Отработано$|^Общее время изготовления$') { $columnRange.Interior.Color = 0xD9EAD3 }
         elseif ($title -match '^Простой$|^Простой всего$|Пауза') { $columnRange.Interior.Color = 0xFFF2CC }
         elseif ($title -match 'Ожидание') { $columnRange.Interior.Color = 0xE7E6E6 }
@@ -113,7 +117,7 @@ try {
     [void](Add-ReportSheet $workbook 'Сводка по дням' (Join-Path $ReportsRoot 'Сводка_по_дням.csv'))
     [void](Add-ReportSheet $workbook 'За месяц' (Join-Path $ReportsRoot 'Сводка_за_месяц.csv'))
     [void](Add-ReportSheet $workbook 'Изделия' (Join-Path $ReportsRoot 'Статистика_по_изделиям.csv'))
-    [void](Add-ReportSheet $workbook 'Операции' (Join-Path $ReportsRoot 'Время_по_УП.csv'))
+    [void](Add-ReportSheet $workbook 'Итоги УП' (Join-Path $ReportsRoot 'Итоги_УП_по_изделиям.csv'))
     $downtimeColumns = @('Дата','День недели','Станок','Работа','Простой всего','Пауза (жёлтая)','Ожидание (белая)','Авария (красная)','Инектра выключена','Нет сигнала','Работа, ч (число)','Простой, ч (число)','Пауза, ч (число)','Ожидание, ч (число)','Авария, ч (число)')
     [void](Add-ReportSheet $workbook 'Простои' (Join-Path $ReportsRoot 'Простои_станков.csv') $downtimeColumns)
 
@@ -124,6 +128,7 @@ try {
         @('Краткий отчёт','Дата, станок, изделие, общее время изготовления, простой и количество без детализации по УП.'),
         @('Сводка по дням','Отработанное время, простой, количество, метраж и объём по каждому изделию за день.'),
         @('За месяц','Сумма отработанного времени, простоя, количества, метража и объёма за календарный месяц.'),
+        @('Итоги УП','Одна строка на изделие за день: все связанные УП и подпрограммы суммируются без детализации операций и статуса сигнала.'),
         @('Работа','Только зелёная кнопка «Работа»; состояние RUN подтверждено интерфейсом Инектры.'),
         @('Пауза','Жёлтая кнопка HOLD/PAUSE.'),
         @('Ожидание','Белое состояние READY/IDLE/STOP — подтверждённый простой.'),
@@ -133,7 +138,7 @@ try {
         @('Габарит изделия','Медианный габарит повторяющихся блоков первого слоя с учётом диаметра фрезы.'),
         @('Высота изделия','Разница между верхом заготовки из Material Size и минимальным рабочим Z.'),
         @('Связь операций','Все УП одной проектной папки наследуют количество и геометрию черновой: чистовая, доработка, шканты, переворот, V90, петли, фасонка.'),
-        @('Выпуск','Начисляется на завершённом цикле черновой УП. Прямая чистовая без черновой учитывается отдельно как аномалия.'),
+        @('Выпуск','Количество готовых изделий начисляется после завершения последней производственной операции проекта — обычно фасонки или обрезки. Геометрия и количество наследуются от черновой УП.'),
         @('Единицы времени','Меньше часа показано в минутах; от часа — в часах. Числовые колонки оставлены для формул и сводных таблиц.'),
         @('Обновлено',(Get-Date).ToString('yyyy-MM-dd HH:mm:ss'))
     )
@@ -152,11 +157,15 @@ try {
     $method.Rows.AutoFit() | Out-Null
     $method.Application.ActiveWindow.DisplayGridlines = $false
 
-    foreach ($sheetName in @('Методика','Простои','Операции','Изделия','За месяц','Сводка по дням','Краткий отчёт')) {
+    foreach ($sheetName in @('Методика','Простои','Итоги УП','Изделия','За месяц','Сводка по дням','Краткий отчёт')) {
         $workbook.Worksheets.Item($sheetName).Move($workbook.Worksheets.Item(1))
     }
     $blankSheet.Delete()
-    $workbook.Worksheets.Item('Изделия').Activate()
+    Release-ComObject $blankSheet
+    $blankSheet = $null
+    $workbook.Worksheets.Item('Итоги УП').Activate()
+    Release-ComObject $method
+    $method = $null
     $workbook.SaveAs($temporaryPath, 51)
     $workbook.Close($false)
     Release-ComObject $workbook
@@ -164,6 +173,22 @@ try {
     $excel.Quit()
     Release-ComObject $excel
     $excel = $null
+    [GC]::Collect()
+    [GC]::WaitForPendingFinalizers()
+    [GC]::Collect()
+    [GC]::WaitForPendingFinalizers()
+
+    $temporaryReady = $false
+    for ($attempt = 0; $attempt -lt 20; $attempt++) {
+        try {
+            $stream = New-Object IO.FileStream($temporaryPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None)
+            $stream.Dispose()
+            $temporaryReady = $true
+            break
+        }
+        catch { Start-Sleep -Milliseconds 100 }
+    }
+    if (-not $temporaryReady) { throw ('Excel не освободил временный файл отчёта: ' + $temporaryPath) }
     Copy-Item -LiteralPath $temporaryPath -Destination $OutputPath -Force
     Remove-Item -LiteralPath $temporaryPath -Force
 }
