@@ -1,7 +1,11 @@
 Pattern;Operation;SortOrder
 (?i)ДОРАБОТ|REWORK;REWORK;5
-(?i)ШКАНТ|КРЕП[ЕЁ]Ж|ПЕТЕЛ|ЧИСТК;PREPARATION;10
-(?i)ФАСК|ОБРЕЗ|ФИГУР;EDGE;20
+(?i)ШКАНТ;DOWELS;10
+(?i)ОБРАТ|ПЕРЕВОРОТ|ЗАДН|BACK;REVERSAL;12
+(?i)ПЕТЕЛ|ПЕТЛИ|HINGE;HINGES;14
+(?i)V\s*90;V_CUT;16
+(?i)КРЕП[ЕЁ]Ж|ЧИСТК;PREPARATION;18
+(?i)ФАСОН|ФАСК|ОБРЕЗ|ФИГУР;EDGE;20
 (?i)ГРАВ|V\d+;ENGRAVING;30
 (?i)ПРЕДЧИСТ|Q10;PREFINISH;40
 (?i)ЧЕРНОВ|D12;ROUGHING;50

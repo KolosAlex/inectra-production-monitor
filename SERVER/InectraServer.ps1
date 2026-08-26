@@ -7,9 +7,12 @@
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
-$ServerVersion = '2.2.2'
+$ServerVersion = '2.3.0'
 $InstallRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 if (-not $ConfigPath) { $ConfigPath = Join-Path $InstallRoot 'server-config.json' }
+$GcodeModulePath = Join-Path $InstallRoot 'GcodeAnalysis.psm1'
+if (-not (Test-Path -LiteralPath $GcodeModulePath)) { throw 'GcodeAnalysis.psm1 is missing next to InectraServer.ps1.' }
+Import-Module $GcodeModulePath -Force
 
 function Get-ShareName {
     return ([string][char]0x0443) + ([string][char]0x043F)
@@ -42,6 +45,7 @@ $DailyRoot = Join-Path $ReportsRoot 'daily'
 $CacheRoot = Join-Path $OutputRoot 'cache\gcode'
 $PidPath = Join-Path $InstallRoot 'server.pid'
 $LogPath = Join-Path $InstallRoot 'server.log'
+$script:ProjectAnalysisCache = @{}
 
 New-Item -ItemType Directory -Path $OutputRoot, $ReportsRoot, $DailyRoot, $CacheRoot -Force | Out-Null
 
@@ -116,6 +120,10 @@ function Get-RussianOperationName {
         'ROUGHING' { return 'Черновая' }
         'PREFINISH' { return 'Предчистовая' }
         'FINISHING' { return 'Чистовая' }
+        'DOWELS' { return 'Шканты' }
+        'REVERSAL' { return 'Переворот / обратная сторона' }
+        'HINGES' { return 'Петли' }
+        'V_CUT' { return 'V90' }
         'ENGRAVING' { return 'Гравировка' }
         'PREPARATION' { return 'Подготовка и крепёж' }
         'EDGE' { return 'Фаска и обрезка' }
@@ -193,7 +201,7 @@ function Get-PathKey {
 function Resolve-ProgramPath {
     param([string]$OriginalPath)
     if (-not $OriginalPath) { return '' }
-    $normalized = (Repair-Mojibake $OriginalPath).Replace('/', '\')
+    $normalized = (Repair-Mojibake $OriginalPath).Trim().Trim([char]0xFEFF).Trim('"').Replace('/', '\')
     if (Test-Path -LiteralPath $normalized) { return $normalized }
     $needle = '\' + (Get-ShareName) + '\'
     $index = $normalized.ToLowerInvariant().IndexOf($needle.ToLowerInvariant())
@@ -235,94 +243,80 @@ function Analyze-Gcode {
     param([string]$OriginalPath)
     $resolved = Resolve-ProgramPath $OriginalPath
     if (-not $resolved) { return $null }
-    $file = Get-Item -LiteralPath $resolved
-    $identity = $resolved.ToLowerInvariant() + '|' + $file.Length + '|' + $file.LastWriteTimeUtc.Ticks
-    $cachePath = Join-Path $CacheRoot ((Get-PathKey $identity) + '.json')
-    if (Test-Path -LiteralPath $cachePath) {
-        try { return (Get-Content -LiteralPath $cachePath -Raw -Encoding UTF8 | ConvertFrom-Json) } catch {}
+    return Get-InectraGcodeAnalysis -Path $resolved -CacheRoot $CacheRoot -MaxBytes ([int64]$Config.MaxGcodeAnalysisBytes)
+}
+
+function Get-ProjectRoot {
+    param([string]$ResolvedPath)
+    if (-not $ResolvedPath) { return '' }
+    $directory = Split-Path -Parent $ResolvedPath
+    $leaf = Split-Path -Leaf $directory
+    if ($leaf -match '(?i)^(ZAD|ЗАД|BACK|ОБРАТ|ОБРАТКА|ПЕРЕВОРОТ|ТЫЛ|ИЗНАНКА)') {
+        $directory = Split-Path -Parent $directory
+    }
+    return $directory
+}
+
+function Get-RoughingScore {
+    param([IO.FileInfo]$File)
+    $text = Repair-Mojibake $File.BaseName
+    $score = 0
+    if ($text -match '(?i)ЧЕРНОВ|ROUGH') { $score += 200 }
+    if ($text -match '(?i)(?:^|[^0-9])(D|L)?\s*12(?:\s*ММ)?(?:[^0-9]|$)') { $score += 60 }
+    elseif ($text -match '(?i)(?:^|[^0-9])(D|L)?\s*8(?:\s*ММ)?(?:[^0-9]|$)') { $score += 35 }
+    if ($text -match '^\D*1(?:\D|$)') { $score += 10 }
+    if ($text -match '(?i)ЧИСТОВ|FINISH|ДОРАБОТ|ШКАНТ|ПЕТЛ|ФАСОН|ФАСК|V\s*90|ОБРАТ|ПЕРЕВОРОТ') { $score -= 120 }
+    return $score
+}
+
+function Get-ProjectAnalysis {
+    param([string]$OriginalPath)
+    $resolved = Resolve-ProgramPath $OriginalPath
+    if (-not $resolved) { return $null }
+    $root = Get-ProjectRoot $resolved
+    if (-not $root) { return $null }
+    $key = $root.ToUpperInvariant()
+    if ($script:ProjectAnalysisCache.ContainsKey($key)) { return $script:ProjectAnalysisCache[$key] }
+
+    $files = @(Get-ChildItem -LiteralPath $root -Recurse -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Extension -match '(?i)^\.(tap|nc|gcode|cnc)$' } |
+        Select-Object -First 250)
+    if ($files.Count -eq 0) { $files = @(Get-Item -LiteralPath $resolved) }
+    $ranked = @($files | ForEach-Object {
+        [pscustomobject]@{ File = $_; Score = Get-RoughingScore $_ }
+    } | Sort-Object @{Expression='Score';Descending=$true}, @{Expression={$_.File.Name};Ascending=$true})
+    $roughCandidate = $ranked[0].File
+    $hasRoughing = [bool]($roughCandidate.BaseName -match '(?i)ЧЕРНОВ|ROUGH')
+    if (-not $hasRoughing) { $roughCandidate = Get-Item -LiteralPath $resolved }
+    $analysis = Analyze-Gcode $roughCandidate.FullName
+    if ($null -eq $analysis) { return $null }
+    $folderQuantityMatch = [regex]::Match((Split-Path -Leaf $root), '(?i)(\d+)\s*ШТ')
+    if ([int](Convert-ToDouble $analysis.FilenamePieces) -le 0 -and $folderQuantityMatch.Success) {
+        $folderQuantity = [int]$folderQuantityMatch.Groups[1].Value
+        $analysis.DetectedZones = $folderQuantity
+        $analysis.ZoneConfidence = 'HIGH'
+        $folderBasis = 'в имени папки проекта: ' + $folderQuantity + ' шт'
+        $analysis.AnalysisBasis = $(if ($analysis.AnalysisBasis) { [string]$analysis.AnalysisBasis + '; ' + $folderBasis } else { $folderBasis })
     }
 
-    $header = Read-GcodeHeader $resolved
-    $result = [ordered]@{
-        Path = $resolved
-        FileLength = $file.Length
-        LastWriteTimeUtc = $file.LastWriteTimeUtc.ToString('o')
-        MaterialWidthMm = $header[0]
-        MaterialLengthMm = $header[1]
-        MaterialHeightMm = $header[2]
-        GeometryWidthMm = 0
-        GeometryHeightMm = 0
-        DetectedZones = 0
-        ZoneConfidence = 'LOW'
-        UniqueCutY = 0
-        AnalyzedAtIso = [DateTimeOffset]::Now.ToString('o')
+    $operationOrder = @{ ROUGHING=10; PREFINISH=20; FINISHING=30; REWORK=40; DOWELS=50; REVERSAL=60; V_CUT=70; HINGES=80; ENGRAVING=90; EDGE=100; PREPARATION=110; ADDITIONAL=120; UNCLASSIFIED=120 }
+    $operationCodes = New-Object System.Collections.Generic.List[string]
+    foreach ($file in $files) {
+        $operationCode = Get-OperationName $file.Name $file.FullName ''
+        if (-not $operationCodes.Contains($operationCode)) { $operationCodes.Add($operationCode) }
     }
-
-    if ($file.Length -le [int64]$Config.MaxGcodeAnalysisBytes -and $header[2] -gt 0) {
-        $x = 0.0
-        $y = 0.0
-        $z = 0.0
-        $minX = [double]::PositiveInfinity
-        $maxX = [double]::NegativeInfinity
-        $cutY = New-Object 'System.Collections.Generic.HashSet[double]'
-        $axisRegex = New-Object Text.RegularExpressions.Regex('([XYZ])\s*(-?\d+(?:\.\d+)?)', [Text.RegularExpressions.RegexOptions]::IgnoreCase)
-        $stream = New-Object IO.FileStream($resolved, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
-        try {
-            $reader = New-Object IO.StreamReader($stream, [Text.Encoding]::GetEncoding(1251), $true)
-            try {
-                while (-not $reader.EndOfStream) {
-                    $line = $reader.ReadLine()
-                    $matches = $axisRegex.Matches($line)
-                    if ($matches.Count -eq 0) { continue }
-                    $xyMove = $false
-                    foreach ($match in $matches) {
-                        $axis = $match.Groups[1].Value.ToUpperInvariant()
-                        $value = Convert-ToDouble $match.Groups[2].Value
-                        if ($axis -eq 'X') { $x = $value; $xyMove = $true }
-                        elseif ($axis -eq 'Y') { $y = $value; $xyMove = $true }
-                        elseif ($axis -eq 'Z') { $z = $value }
-                    }
-                    if ($xyMove -and $z -le ($header[2] + 2.0)) {
-                        if ($x -lt $minX) { $minX = $x }
-                        if ($x -gt $maxX) { $maxX = $x }
-                        [void]$cutY.Add([math]::Round($y, 1))
-                    }
-                }
-            }
-            finally { $reader.Dispose() }
-        }
-        finally { $stream.Dispose() }
-
-        $ys = @($cutY | Sort-Object)
-        $result.UniqueCutY = $ys.Count
-        if ($ys.Count -ge 20 -and -not [double]::IsInfinity($minX)) {
-            $groups = New-Object System.Collections.Generic.List[object]
-            $groupStart = $ys[0]
-            $previous = $ys[0]
-            $groupCount = 1
-            for ($index = 1; $index -lt $ys.Count; $index++) {
-                $current = $ys[$index]
-                if (($current - $previous) -gt 5.0) {
-                    $groups.Add([pscustomobject]@{ Start=$groupStart; End=$previous; Count=$groupCount })
-                    $groupStart = $current
-                    $groupCount = 1
-                }
-                else { $groupCount++ }
-                $previous = $current
-            }
-            $groups.Add([pscustomobject]@{ Start=$groupStart; End=$previous; Count=$groupCount })
-            $dense = @($groups | Where-Object { $_.Count -ge 50 -and ($_.End - $_.Start) -ge 50 })
-            if ($dense.Count -ge 1) {
-                $result.DetectedZones = $dense.Count
-                $result.GeometryWidthMm = [math]::Round($maxX - $minX, 3)
-                $result.GeometryHeightMm = [math]::Round((($dense | ForEach-Object { $_.End - $_.Start } | Measure-Object -Average).Average), 3)
-                $result.ZoneConfidence = 'HIGH'
-            }
-        }
+    $operations = @($operationCodes | Sort-Object { if ($operationOrder.ContainsKey($_)) { $operationOrder[$_] } else { 999 } } | ForEach-Object { Get-RussianOperationName $_ })
+    $result = [pscustomobject][ordered]@{
+        ProjectRoot = $root
+        ProjectName = Get-CleanLabel (Split-Path -Leaf $root)
+        RoughingProgram = $roughCandidate.Name
+        HasRoughing = $hasRoughing
+        DirectFinishingAnomaly = (-not $hasRoughing)
+        OperationChain = $operations -join ' → '
+        Analysis = $analysis
     }
-
-    $result | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $cachePath -Encoding UTF8
-    return [pscustomobject]$result
+    $script:ProjectAnalysisCache[$key] = $result
+    return $result
 }
 
 function Import-ClientEvents {
@@ -394,37 +388,54 @@ function New-OperationRecord {
     param([object]$Event, [string]$Confidence)
     $machineRule = Get-MachineRule $Event.MachineName $Event.MachineFolder $Event.Computer
     $productRule = Get-ProductRule $Event.Product $Event.FullPath
+    $operation = Get-OperationName $Event.Program $Event.FullPath $Event.Operation
     $analysis = $null
-    $isFinal = $false
+    $project = $null
     $piecesPerSpindle = 0
     $widthMm = 0.0
-    $heightMm = 0.0
-    $productName = if ($Event.Product) { $Event.Product } else { '(unknown product)' }
+    $lengthMm = 0.0
+    $productHeightMm = 0.0
+    $productName = if ($Event.Product) { Get-CleanLabel $Event.Product } else { 'Не определено' }
+
+    try {
+        $project = Get-ProjectAnalysis $Event.FullPath
+        if ($null -ne $project) {
+            $analysis = $project.Analysis
+            if (-not $Event.Product -or $productName -eq 'Не определено') { $productName = $project.ProjectName }
+            $piecesPerSpindle = [int](Convert-ToDouble $analysis.DetectedZones)
+            $widthMm = Convert-ToDouble $analysis.GeometryWidthMm
+            $lengthMm = Convert-ToDouble $analysis.GeometryHeightMm
+            $productHeightMm = Convert-ToDouble $analysis.ProductHeightMm
+        }
+    }
+    catch { Write-ServerLog ('Gcode project analysis failed: ' + $_.Exception.Message) }
+
     if ($null -ne $productRule) {
         $productName = [string]$productRule.ProductName
-        $piecesPerSpindle = [int](Convert-ToDouble $productRule.PiecesPerSpindle)
-        $widthMm = Convert-ToDouble $productRule.WidthMm
-        $heightMm = Convert-ToDouble $productRule.HeightMm
-        try { $isFinal = [string]$Event.Program -match [string]$productRule.FinalProgramPattern } catch {}
+        $configuredPieces = [int](Convert-ToDouble $productRule.PiecesPerSpindle)
+        $configuredWidth = Convert-ToDouble $productRule.WidthMm
+        $configuredLength = Convert-ToDouble $productRule.HeightMm
+        if ($configuredPieces -gt 0) { $piecesPerSpindle = $configuredPieces }
+        if ($configuredWidth -gt 0) { $widthMm = $configuredWidth }
+        if ($configuredLength -gt 0) { $lengthMm = $configuredLength }
     }
-
-    if ($isFinal -or $piecesPerSpindle -le 0 -or $widthMm -le 0 -or $heightMm -le 0) {
-        try { $analysis = Analyze-Gcode $Event.FullPath } catch { Write-ServerLog ('Gcode analysis failed: ' + $_.Exception.Message) }
-    }
-    if ($piecesPerSpindle -le 0 -and $null -ne $analysis -and $analysis.ZoneConfidence -eq 'HIGH') {
-        $piecesPerSpindle = [int]$analysis.DetectedZones
-    }
-    if ($widthMm -le 0 -and $null -ne $analysis) { $widthMm = Convert-ToDouble $analysis.GeometryWidthMm }
-    if ($heightMm -le 0 -and $null -ne $analysis) { $heightMm = Convert-ToDouble $analysis.GeometryHeightMm }
 
     $spindles = [int](Convert-ToDouble $machineRule.Spindles)
     if ($spindles -lt 1) { $spindles = 1 }
-    $batches = if ($isFinal) { 1 } else { 0 }
+    # A batch starts on the roughing cycle. All later files in the project
+    # inherit its quantity and geometry but must not increase production.
+    $isDirectFinishing = $null -ne $project -and [bool]$project.DirectFinishingAnomaly -and $operation -eq 'FINISHING'
+    $batches = if ($operation -eq 'ROUGHING' -or $isDirectFinishing) { 1 } else { 0 }
     $pieces = $batches * $piecesPerSpindle * $spindles
-    $finishedArea = $pieces * $widthMm * $heightMm / 1000000.0
+    $pieceArea = $widthMm * $lengthMm / 1000000.0
+    $pieceVolume = $widthMm * $lengthMm * $productHeightMm / 1000000000.0
+    $finishedArea = $pieces * $pieceArea
+    $finishedVolume = $pieces * $pieceVolume
     $materialArea = 0.0
+    $materialVolume = 0.0
     if ($batches -gt 0 -and $null -ne $analysis) {
         $materialArea = (Convert-ToDouble $analysis.MaterialWidthMm) * (Convert-ToDouble $analysis.MaterialLengthMm) * $spindles / 1000000.0
+        $materialVolume = (Convert-ToDouble $analysis.MaterialWidthMm) * (Convert-ToDouble $analysis.MaterialLengthMm) * (Convert-ToDouble $analysis.MaterialHeightMm) * $spindles / 1000000000.0
     }
     $end = $Event.Timestamp
     $start = $end.AddSeconds(-[double]$Event.DurationSeconds)
@@ -436,13 +447,34 @@ function New-OperationRecord {
         Machine = [string]$machineRule.MachineName
         Product = $productName
         Program = $Event.Program
-        Operation = Get-OperationName $Event.Program $Event.FullPath $Event.Operation
+        Operation = $operation
         DurationHours = [double]$Event.DurationSeconds / 3600.0
         Spindles = $spindles
+        PiecesPerSpindle = $piecesPerSpindle
         Batches = $batches
         Pieces = $pieces
+        ProductWidthMm = [math]::Round($widthMm, 3)
+        ProductLengthMm = [math]::Round($lengthMm, 3)
+        ProductHeightMm = [math]::Round($productHeightMm, 3)
+        PieceAreaM2 = [math]::Round($pieceArea, 6)
+        PieceVolumeM3 = [math]::Round($pieceVolume, 8)
         FinishedAreaM2 = $finishedArea
+        FinishedVolumeM3 = $finishedVolume
         MaterialAreaM2 = $materialArea
+        MaterialVolumeM3 = $materialVolume
+        MaterialWidthMm = $(if ($null -ne $analysis) { Convert-ToDouble $analysis.MaterialWidthMm } else { 0.0 })
+        MaterialLengthMm = $(if ($null -ne $analysis) { Convert-ToDouble $analysis.MaterialLengthMm } else { 0.0 })
+        MaterialHeightMm = $(if ($null -ne $analysis) { Convert-ToDouble $analysis.MaterialHeightMm } else { 0.0 })
+        ToolDiameterMm = $(if ($null -ne $analysis) { Convert-ToDouble $analysis.ToolDiameterMm } else { 0.0 })
+        ToolDescription = $(if ($null -ne $analysis) { [string]$analysis.ToolDescription } else { '' })
+        FirstPassZ = $(if ($null -ne $analysis) { Convert-ToDouble $analysis.FirstPassZ } else { 0.0 })
+        MinCutZ = $(if ($null -ne $analysis) { Convert-ToDouble $analysis.MinCutZ } else { 0.0 })
+        AnalysisConfidence = $(if ($null -ne $analysis) { [string]$analysis.ZoneConfidence } else { 'NONE' })
+        AnalysisBasis = $(if ($null -ne $analysis) { [string]$analysis.AnalysisBasis } else { '' })
+        ProjectRoot = $(if ($null -ne $project) { [string]$project.ProjectRoot } else { '' })
+        RoughingProgram = $(if ($null -ne $project) { [string]$project.RoughingProgram } else { '' })
+        OperationChain = $(if ($null -ne $project) { [string]$project.OperationChain } else { '' })
+        DirectFinishingAnomaly = $(if ($null -ne $project) { [bool]$project.DirectFinishingAnomaly } else { $false })
         Confidence = $Confidence
         FullPath = $Event.FullPath
     }
@@ -472,10 +504,28 @@ function Build-DailyProduction {
             Machine = $rows[0].Machine
             Product = $rows[0].Product
             Spindles = [int](($rows | Measure-Object -Property Spindles -Maximum).Maximum)
+            PiecesPerSpindle = [int](($rows | Measure-Object -Property PiecesPerSpindle -Maximum).Maximum)
             CompletedBatches = [int](Sum-Property $rows 'Batches')
             ProducedPieces = [int](Sum-Property $rows 'Pieces')
+            ProductWidthMm = [math]::Round([double](($rows | Measure-Object -Property ProductWidthMm -Maximum).Maximum), 3)
+            ProductLengthMm = [math]::Round([double](($rows | Measure-Object -Property ProductLengthMm -Maximum).Maximum), 3)
+            ProductHeightMm = [math]::Round([double](($rows | Measure-Object -Property ProductHeightMm -Maximum).Maximum), 3)
+            PieceAreaM2 = [math]::Round([double](($rows | Measure-Object -Property PieceAreaM2 -Maximum).Maximum), 6)
+            PieceVolumeM3 = [math]::Round([double](($rows | Measure-Object -Property PieceVolumeM3 -Maximum).Maximum), 8)
             FinishedAreaM2 = [math]::Round((Sum-Property $rows 'FinishedAreaM2'), 3)
+            FinishedVolumeM3 = [math]::Round((Sum-Property $rows 'FinishedVolumeM3'), 5)
             MaterialAreaM2 = [math]::Round((Sum-Property $rows 'MaterialAreaM2'), 3)
+            MaterialVolumeM3 = [math]::Round((Sum-Property $rows 'MaterialVolumeM3'), 5)
+            MaterialWidthMm = [math]::Round([double](($rows | Measure-Object -Property MaterialWidthMm -Maximum).Maximum), 3)
+            MaterialLengthMm = [math]::Round([double](($rows | Measure-Object -Property MaterialLengthMm -Maximum).Maximum), 3)
+            MaterialHeightMm = [math]::Round([double](($rows | Measure-Object -Property MaterialHeightMm -Maximum).Maximum), 3)
+            ToolDiameterMm = [math]::Round([double](($rows | Measure-Object -Property ToolDiameterMm -Maximum).Maximum), 3)
+            ToolDescription = [string]($rows | Where-Object { $_.ToolDescription } | Select-Object -First 1 -ExpandProperty ToolDescription)
+            RoughingProgram = [string]($rows | Where-Object { $_.RoughingProgram } | Select-Object -First 1 -ExpandProperty RoughingProgram)
+            OperationChain = [string]($rows | Where-Object { $_.OperationChain } | Select-Object -First 1 -ExpandProperty OperationChain)
+            DirectFinishingAnomaly = @($rows | Where-Object { $_.DirectFinishingAnomaly }).Count -gt 0
+            AnalysisConfidence = [string]($rows | Where-Object { $_.AnalysisConfidence -and $_.AnalysisConfidence -ne 'NONE' } | Select-Object -First 1 -ExpandProperty AnalysisConfidence)
+            AnalysisBasis = [string]($rows | Where-Object { $_.AnalysisBasis } | Select-Object -First 1 -ExpandProperty AnalysisBasis)
             RoughingHours = [math]::Round((Sum-Property $rough 'DurationHours'), 3)
             PrefinishHours = [math]::Round((Sum-Property $prefinish 'DurationHours'), 3)
             FinishingHours = [math]::Round((Sum-Property $finish 'DurationHours'), 3)
@@ -587,6 +637,9 @@ function Build-TelemetryIntervals {
             $state = ([string]$current.State).ToUpperInvariant()
             $activeSeconds = if ($state -eq 'RUN') { $seconds } else { 0.0 }
             $pausedSeconds = if ($state -like 'HOLD*') { $seconds } else { 0.0 }
+            $idleSeconds = if ($state -in @('IDLE', 'READY', 'STOP', 'STOPPED', 'DOOR', 'SLEEP')) { $seconds } else { 0.0 }
+            $alarmSeconds = if ($state -eq 'ALARM') { $seconds } else { 0.0 }
+            $appOffSeconds = if ($state -eq 'APP_OFF') { $seconds } else { 0.0 }
             # Downtime is counted only from an explicit stop state. A loaded
             # program with stale/no controller signal remains unconfirmed.
             $confirmedDowntime = if (
@@ -607,6 +660,9 @@ function Build-TelemetryIntervals {
                 LoadedSeconds = [double]$seconds
                 ActiveSeconds = [double]$activeSeconds
                 PausedSeconds = [double]$pausedSeconds
+                IdleSeconds = [double]$idleSeconds
+                AlarmSeconds = [double]$alarmSeconds
+                AppOffSeconds = [double]$appOffSeconds
                 ConfirmedDowntimeSeconds = [double]$confirmedDowntime
                 UnconfirmedSeconds = [double]$unconfirmedSeconds
                 SessionStarts = $(if ($sessionStart) { 1 } else { 0 })
@@ -622,6 +678,24 @@ function Get-NullableHours {
     return [math]::Round($Seconds / 3600.0, 3)
 }
 
+function Get-RussianWeekday {
+    param([string]$DateText)
+    try {
+        $date = [datetime]::ParseExact($DateText, 'yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)
+        $culture = [Globalization.CultureInfo]::GetCultureInfo('ru-RU')
+        return $culture.DateTimeFormat.GetDayName($date.DayOfWeek)
+    }
+    catch { return '' }
+}
+
+function Format-RussianDuration {
+    param([double]$Seconds)
+    if ($Seconds -le 0) { return '' }
+    if ($Seconds -lt 3600) { return ('{0} мин' -f [math]::Max(1, [math]::Round($Seconds / 60.0))) }
+    $culture = [Globalization.CultureInfo]::GetCultureInfo('ru-RU')
+    return ([math]::Round($Seconds / 3600.0, 2).ToString('0.##', $culture) + ' ч')
+}
+
 function Build-RussianProgramStats {
     param([object[]]$Intervals)
     $output = New-Object System.Collections.Generic.List[object]
@@ -630,22 +704,31 @@ function Build-RussianProgramStats {
         $loaded = Sum-Property $rows 'LoadedSeconds'
         $active = Sum-Property $rows 'ActiveSeconds'
         $paused = Sum-Property $rows 'PausedSeconds'
+        $idle = Sum-Property $rows 'IdleSeconds'
+        $alarm = Sum-Property $rows 'AlarmSeconds'
+        $appOff = Sum-Property $rows 'AppOffSeconds'
         $downtime = Sum-Property $rows 'ConfirmedDowntimeSeconds'
         # Derive the unknown bucket as the balance so the three states stay
         # mutually exclusive even while telemetry files are being appended.
         $unconfirmed = [math]::Max(0, $loaded - $active - $downtime)
         $output.Add([pscustomobject][ordered]@{
             'Дата' = $rows[0].Date
+            'День недели' = Get-RussianWeekday $rows[0].Date
             'Станок' = $rows[0].Machine
             'Изделие' = $rows[0].Product
             'Операция' = Get-RussianOperationName ([string]$rows[0].Operation)
             'УП / подпрограмма' = $rows[0].Program
             'Запусков УП' = [int](Sum-Property $rows 'SessionStarts')
-            'Работа подтверждена, ч' = Get-NullableHours $active
-            'Простой подтверждён, ч' = Get-NullableHours $downtime
-            'УП была загружена, ч' = [math]::Round($loaded / 3600.0, 3)
-            'из него пауза HOLD, ч' = Get-NullableHours $paused
-            'Нет подтверждения сигнала, ч' = Get-NullableHours $unconfirmed
+            'Работа' = Format-RussianDuration $active
+            'Простой всего' = Format-RussianDuration $downtime
+            'Пауза (жёлтая)' = Format-RussianDuration $paused
+            'Ожидание (белая)' = Format-RussianDuration $idle
+            'Авария (красная)' = Format-RussianDuration $alarm
+            'Инектра выключена' = Format-RussianDuration $appOff
+            'УП была загружена' = Format-RussianDuration $loaded
+            'Нет подтверждения сигнала' = Format-RussianDuration $unconfirmed
+            'Работа, ч (число)' = Get-NullableHours $active
+            'Простой, ч (число)' = Get-NullableHours $downtime
             'Статус сигнала' = $(
                 if ($active -gt 0 -and $downtime -gt 0) { 'RUN и простой подтверждены контроллером' }
                 elseif ($active -gt 0) { 'RUN подтверждён контроллером' }
@@ -655,7 +738,7 @@ function Build-RussianProgramStats {
             )
         })
     }
-    return @($output | Sort-Object 'Дата','Станок','Изделие','Операция','УП / подпрограмма')
+    return @($output | Sort-Object @{Expression='Дата';Descending=$true},'Станок','Изделие','Операция','УП / подпрограмма')
 }
 
 function Build-RussianDailyStats {
@@ -671,6 +754,10 @@ function Build-RussianDailyStats {
         $rows = @($group.Group)
         $loaded = Sum-Property $rows 'LoadedSeconds'
         $active = Sum-Property $rows 'ActiveSeconds'
+        $paused = Sum-Property $rows 'PausedSeconds'
+        $idle = Sum-Property $rows 'IdleSeconds'
+        $alarm = Sum-Property $rows 'AlarmSeconds'
+        $appOff = Sum-Property $rows 'AppOffSeconds'
         $downtime = Sum-Property $rows 'ConfirmedDowntimeSeconds'
         # Derive the unknown bucket as the balance so every report row obeys:
         # loaded = active + confirmed downtime + no confirmed signal.
@@ -683,12 +770,12 @@ function Build-RussianDailyStats {
         foreach ($operationGroup in @($rows | Group-Object Operation)) {
             $operationSeconds = Sum-Property @($operationGroup.Group) 'ActiveSeconds'
             if ($operationSeconds -gt 0) {
-                $breakdown.Add(('{0}: {1:N2} ч' -f (Get-RussianOperationName ([string]$operationGroup.Name)), ($operationSeconds / 3600.0)))
+                $breakdown.Add(('{0}: {1}' -f (Get-RussianOperationName ([string]$operationGroup.Name)), (Format-RussianDuration $operationSeconds)))
             }
         }
 
         $commentParts = New-Object System.Collections.Generic.List[string]
-        if (-not $configured) { $commentParts.Add('Не настроены норма выпуска и финальная УП изделия') }
+        if (-not $configured -and $null -eq $technicalRow) { $commentParts.Add('Черновая УП ещё не найдена или не проанализирована') }
         if ($downtime -gt 0) { $commentParts.Add('Простой подтверждён состоянием контроллера') }
         if ($unconfirmed -gt 300) { $commentParts.Add('Нет свежего сигнала: время не отнесено ни к работе, ни к простою') }
 
@@ -696,7 +783,7 @@ function Build-RussianDailyStats {
         $batches = $null
         $area = $null
         $piecesPerHour = $null
-        if ($configured -and $null -ne $technicalRow) {
+        if ($null -ne $technicalRow) {
             $batches = [int]$technicalRow.CompletedBatches
             $pieces = [int]$technicalRow.ProducedPieces
             $area = [double](Convert-ToDouble $technicalRow.FinishedAreaM2)
@@ -705,18 +792,40 @@ function Build-RussianDailyStats {
 
         $output.Add([pscustomobject][ordered]@{
             'Дата' = $rows[0].Date
+            'День недели' = Get-RussianWeekday $rows[0].Date
             'Станок' = $rows[0].Machine
             'Изделие' = $rows[0].Product
             'Подпрограмм, шт' = @($rows.Program | Sort-Object -Unique).Count
             'Запусков УП' = [int](Sum-Property $rows 'SessionStarts')
-            'Работа подтверждена, ч' = [math]::Round($active / 3600.0, 3)
-            'Простой подтверждён, ч' = Get-NullableHours $downtime
-            'УП была загружена, ч' = [math]::Round($loaded / 3600.0, 3)
-            'Нет подтверждения сигнала, ч' = Get-NullableHours $unconfirmed
+            'Работа' = Format-RussianDuration $active
+            'Простой всего' = Format-RussianDuration $downtime
+            'Пауза (жёлтая)' = Format-RussianDuration $paused
+            'Ожидание (белая)' = Format-RussianDuration $idle
+            'Авария (красная)' = Format-RussianDuration $alarm
+            'Инектра выключена' = Format-RussianDuration $appOff
+            'УП была загружена' = Format-RussianDuration $loaded
+            'Нет подтверждения сигнала' = Format-RussianDuration $unconfirmed
+            'Работа, ч (число)' = Get-NullableHours $active
+            'Простой, ч (число)' = Get-NullableHours $downtime
             'Разбивка подтверждённого времени' = $(if ($breakdown.Count -gt 0) { $breakdown -join '; ' } else { '' })
             'Партии' = $batches
+            'Шпинделей' = $(if ($null -ne $technicalRow) { [int](Get-PropertyValue $technicalRow 'Spindles' 0) } else { $null })
+            'Изделий на шпиндель' = $(if ($null -ne $technicalRow) { [int](Get-PropertyValue $technicalRow 'PiecesPerSpindle' 0) } else { $null })
             'Изделия, шт' = $pieces
+            'Ширина изделия, мм' = $(if ($null -ne $technicalRow) { Convert-ToDouble (Get-PropertyValue $technicalRow 'ProductWidthMm' 0) } else { $null })
+            'Длина изделия, мм' = $(if ($null -ne $technicalRow) { Convert-ToDouble (Get-PropertyValue $technicalRow 'ProductLengthMm' 0) } else { $null })
+            'Высота изделия, мм' = $(if ($null -ne $technicalRow) { Convert-ToDouble (Get-PropertyValue $technicalRow 'ProductHeightMm' 0) } else { $null })
+            'Площадь одного изделия, м2' = $(if ($null -ne $technicalRow) { Convert-ToDouble (Get-PropertyValue $technicalRow 'PieceAreaM2' 0) } else { $null })
+            'Объём одного изделия, м3' = $(if ($null -ne $technicalRow) { Convert-ToDouble (Get-PropertyValue $technicalRow 'PieceVolumeM3' 0) } else { $null })
             'Готовая площадь, м2' = $area
+            'Готовый объём, м3' = $(if ($null -ne $technicalRow) { Convert-ToDouble (Get-PropertyValue $technicalRow 'FinishedVolumeM3' 0) } else { $null })
+            'Заготовка Ш×Д×В, мм' = $(if ($null -ne $technicalRow) { '{0}×{1}×{2}' -f (Get-PropertyValue $technicalRow 'MaterialWidthMm' 0), (Get-PropertyValue $technicalRow 'MaterialLengthMm' 0), (Get-PropertyValue $technicalRow 'MaterialHeightMm' 0) } else { '' })
+            'Черновая фреза, мм' = $(if ($null -ne $technicalRow) { Convert-ToDouble (Get-PropertyValue $technicalRow 'ToolDiameterMm' 0) } else { $null })
+            'Черновая УП' = $(if ($null -ne $technicalRow) { [string](Get-PropertyValue $technicalRow 'RoughingProgram' '') } else { '' })
+            'Цепочка операций' = $(if ($null -ne $technicalRow) { [string](Get-PropertyValue $technicalRow 'OperationChain' '') } else { '' })
+            'Аномалия: без черновой' = $(if ($null -ne $technicalRow -and [bool](Get-PropertyValue $technicalRow 'DirectFinishingAnomaly' $false)) { 'ДА' } else { '' })
+            'Достоверность анализа УП' = $(if ($null -ne $technicalRow) { [string](Get-PropertyValue $technicalRow 'AnalysisConfidence' '') } else { '' })
+            'Основание анализа УП' = $(if ($null -ne $technicalRow) { [string](Get-PropertyValue $technicalRow 'AnalysisBasis' '') } else { '' })
             'Производительность, шт/ч' = $piecesPerHour
             'Достоверность' = $(
                 if ($active -gt 0 -and $downtime -gt 0) { 'Работа и простой подтверждены' }
@@ -728,7 +837,7 @@ function Build-RussianDailyStats {
             'Комментарий' = $commentParts -join '; '
         })
     }
-    return @($output | Sort-Object 'Дата','Станок','Изделие')
+    return @($output | Sort-Object @{Expression='Дата';Descending=$true},'Станок','Изделие')
 }
 
 function Build-UnconfiguredProducts {
@@ -772,32 +881,61 @@ function Get-ScheduledMinutes {
 function Build-DowntimeDaily {
     param([object[]]$Telemetry)
     $output = New-Object System.Collections.Generic.List[object]
+    $maxGap = [double]$Config.MaxTelemetryIntervalSeconds
+    if ($maxGap -le 0) { $maxGap = 150 }
     foreach ($group in @($Telemetry | Group-Object { $_.Date + '|' + $_.Machine + '|' + $_.Computer })) {
-        $rows = @($group.Group)
+        $rows = @($group.Group | Sort-Object Timestamp)
         $rule = Get-MachineRule $rows[0].Machine '' $rows[0].Computer
         $scheduled = Get-ScheduledMinutes ([datetime]::ParseExact($rows[0].Date, 'yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)) $rule
-        $running = @($rows | Where-Object { $_.State -eq 'RUN' }).Count
-        $paused = @($rows | Where-Object { $_.State -like 'HOLD*' }).Count
-        $idle = @($rows | Where-Object { $_.State -eq 'READY' -or $_.State -eq 'IDLE' }).Count
-        $unknown = @($rows | Where-Object { $_.State -eq 'PROGRAM_LOADED_UNKNOWN' }).Count
-        $appOff = @($rows | Where-Object { $_.State -eq 'APP_OFF' }).Count
-        $observed = $rows.Count
-        $noSignal = [math]::Max(0, $scheduled - $observed)
+        $running = 0.0; $paused = 0.0; $idle = 0.0; $alarm = 0.0
+        $unknown = 0.0; $appOff = 0.0; $other = 0.0; $observed = 0.0
+        for ($index = 0; $index -lt ($rows.Count - 1); $index++) {
+            $seconds = ($rows[$index + 1].Timestamp - $rows[$index].Timestamp).TotalSeconds
+            if ($seconds -le 0 -or $seconds -gt $maxGap) { continue }
+            $observed += $seconds
+            $state = ([string]$rows[$index].State).ToUpperInvariant()
+            if ($state -eq 'RUN') { $running += $seconds }
+            elseif ($state -like 'HOLD*') { $paused += $seconds }
+            elseif ($state -eq 'ALARM') { $alarm += $seconds }
+            elseif ($state -in @('IDLE','READY','STOP','STOPPED','DOOR','SLEEP')) { $idle += $seconds }
+            elseif ($state -eq 'APP_OFF' -or -not [bool]$rows[$index].InectraRunning) { $appOff += $seconds }
+            elseif ($state -eq 'PROGRAM_LOADED_UNKNOWN') { $unknown += $seconds }
+            else { $other += $seconds }
+        }
+        $scheduledSeconds = $scheduled * 60.0
+        $noSignal = [math]::Max(0, $scheduledSeconds - $observed)
+        $confirmedDowntime = $paused + $idle + $alarm + $appOff
         $output.Add([pscustomobject][ordered]@{
             Date = $rows[0].Date
+            'Дата' = $rows[0].Date
+            'День недели' = Get-RussianWeekday $rows[0].Date
             Machine = $rows[0].Machine
+            'Станок' = $rows[0].Machine
             ScheduledHours = [math]::Round($scheduled / 60.0, 3)
-            RunningObservedHours = [math]::Round($running / 60.0, 3)
-            PausedHours = [math]::Round($paused / 60.0, 3)
-            IdleObservedHours = [math]::Round($idle / 60.0, 3)
-            ProgramLoadedUnknownHours = [math]::Round($unknown / 60.0, 3)
-            AppOffHours = [math]::Round($appOff / 60.0, 3)
-            NoSignalHours = [math]::Round($noSignal / 60.0, 3)
-            ConfirmedDowntimeHours = [math]::Round(($idle + $appOff) / 60.0, 3)
-            TelemetrySamples = $observed
+            RunningObservedHours = [math]::Round($running / 3600.0, 3)
+            PausedHours = [math]::Round($paused / 3600.0, 3)
+            IdleObservedHours = [math]::Round($idle / 3600.0, 3)
+            AlarmHours = [math]::Round($alarm / 3600.0, 3)
+            ProgramLoadedUnknownHours = [math]::Round(($unknown + $other) / 3600.0, 3)
+            AppOffHours = [math]::Round($appOff / 3600.0, 3)
+            NoSignalHours = [math]::Round($noSignal / 3600.0, 3)
+            ConfirmedDowntimeHours = [math]::Round($confirmedDowntime / 3600.0, 3)
+            'Работа' = Format-RussianDuration $running
+            'Простой всего' = Format-RussianDuration $confirmedDowntime
+            'Пауза (жёлтая)' = Format-RussianDuration $paused
+            'Ожидание (белая)' = Format-RussianDuration $idle
+            'Авария (красная)' = Format-RussianDuration $alarm
+            'Инектра выключена' = Format-RussianDuration $appOff
+            'Нет сигнала' = Format-RussianDuration $noSignal
+            'Работа, ч (число)' = Get-NullableHours $running
+            'Простой, ч (число)' = Get-NullableHours $confirmedDowntime
+            'Пауза, ч (число)' = Get-NullableHours $paused
+            'Ожидание, ч (число)' = Get-NullableHours $idle
+            'Авария, ч (число)' = Get-NullableHours $alarm
+            TelemetrySamples = $rows.Count
         })
     }
-    return @($output | Sort-Object Date, Machine)
+    return @($output | Sort-Object @{Expression='Date';Descending=$true}, Machine)
 }
 
 function Aggregate-Production {
@@ -924,6 +1062,7 @@ body{font-family:Segoe UI,Arial,sans-serif;background:#f3f5f7;color:#20252b;marg
 }
 
 function Invoke-ReportBuild {
+    $script:ProjectAnalysisCache = @{}
     $script:MachineRules = Read-Rules ([string]$Config.MachineConfigPath)
     $script:ProductRules = Read-Rules ([string]$Config.ProductConfigPath)
     $script:OperationRules = Read-Rules ([string]$Config.OperationConfigPath)
@@ -943,6 +1082,7 @@ function Invoke-ReportBuild {
     Export-CsvSafe $russianPrograms (Join-Path $ReportsRoot 'Время_по_УП.csv')
     Export-CsvSafe $unconfiguredProducts (Join-Path $ReportsRoot 'Ненастроенные_изделия.csv')
     Export-CsvSafe $downtime (Join-Path $ReportsRoot 'downtime_daily.csv')
+    Export-CsvSafe $downtime (Join-Path $ReportsRoot 'Простои_станков.csv')
 
     $events = @(Import-ClientEvents)
     $records = @(Build-OperationRecords $events)
@@ -959,6 +1099,16 @@ function Invoke-ReportBuild {
     $russianDaily = @(Build-RussianDailyStats $intervals $daily)
     Export-CsvSafe $russianDaily (Join-Path $ReportsRoot 'Статистика_по_изделиям_данные.csv')
     Export-CsvSafe $russianDaily (Join-Path $ReportsRoot 'Статистика_по_изделиям.csv')
+    $excelBuilder = Join-Path $InstallRoot 'Build-ExcelReport.ps1'
+    if (Test-Path -LiteralPath $excelBuilder) {
+        try {
+            $centralWorkbook = Join-Path $ReportsRoot 'Отчёт Инектра.xlsx'
+            & $excelBuilder -ReportsRoot $ReportsRoot -OutputPath $centralWorkbook | Out-Null
+            $desktopRoot = [Environment]::GetFolderPath('Desktop')
+            if ($desktopRoot) { Copy-Item -LiteralPath $centralWorkbook -Destination (Join-Path $desktopRoot 'Отчёт Инектра.xlsx') -Force }
+        }
+        catch { Write-ServerLog ('Excel report build failed: ' + $_.Exception.Message) }
+    }
     Build-Dashboard $daily $downtime
 
     $status = [ordered]@{

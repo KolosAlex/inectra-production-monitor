@@ -22,6 +22,7 @@ telegram-state.json
 # Build output
 _build/*.zip
 *.zip
+/outputs/
 
 # Windows/editor files
 Thumbs.db
@@ -31,4 +32,3 @@ Desktop.ini
 .vscode/
 *.user
 *.suo
-

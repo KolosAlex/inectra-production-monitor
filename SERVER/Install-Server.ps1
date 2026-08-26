@@ -11,6 +11,8 @@ $ErrorActionPreference = 'Stop'
 
 $SourceRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $SourceScript = Join-Path $SourceRoot 'InectraServer.ps1'
+$SourceGcodeModule = Join-Path $SourceRoot 'GcodeAnalysis.psm1'
+$SourceExcelBuilder = Join-Path $SourceRoot 'Build-ExcelReport.ps1'
 $SourceConfigRoot = Join-Path $SourceRoot 'config'
 $TargetRoot = Join-Path $env:LOCALAPPDATA 'InectraProductionServer'
 $TargetScript = Join-Path $TargetRoot 'InectraServer.ps1'
@@ -44,6 +46,8 @@ if ($Action -eq 'Uninstall') {
 }
 
 if (-not (Test-Path -LiteralPath $SourceScript)) { throw 'InectraServer.ps1 is missing next to the installer.' }
+if (-not (Test-Path -LiteralPath $SourceGcodeModule)) { throw 'GcodeAnalysis.psm1 is missing next to the installer.' }
+if (-not (Test-Path -LiteralPath $SourceExcelBuilder)) { throw 'Build-ExcelReport.ps1 is missing next to the installer.' }
 $share = Get-ShareName
 $inputRoot = $InputRoot
 $outputRoot = $OutputRoot
@@ -56,11 +60,13 @@ $centralConfigRoot = Join-Path $outputRoot 'config'
 New-Item -ItemType Directory -Path $TargetRoot, $inputRoot, $outputRoot, $centralConfigRoot -Force | Out-Null
 Stop-FromPidFile $PidPath
 Copy-Item -LiteralPath $SourceScript -Destination $TargetScript -Force
+Copy-Item -LiteralPath $SourceGcodeModule -Destination (Join-Path $TargetRoot 'GcodeAnalysis.psm1') -Force
+Copy-Item -LiteralPath $SourceExcelBuilder -Destination (Join-Path $TargetRoot 'Build-ExcelReport.ps1') -Force
 
 foreach ($name in @('machines.csv', 'products.csv', 'operations.csv')) {
     $source = Join-Path $SourceConfigRoot $name
     $target = Join-Path $centralConfigRoot $name
-    if (-not (Test-Path -LiteralPath $target)) {
+    if ($name -eq 'operations.csv' -or -not (Test-Path -LiteralPath $target)) {
         Copy-Item -LiteralPath $source -Destination $target -Force
     }
 }
